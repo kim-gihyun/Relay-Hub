@@ -2241,3 +2241,21 @@ body.spotlight-mode .chat-stream {
 .settings-diag-row .meta-line {
   margin-left: auto;
 }
+
+.sync-filter-input {
+  width: 100%;
+  background: var(--surface-muted);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--ink);
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: inherit;
+  transition: background 150ms var(--ease), border-color 150ms var(--ease);
+}
+
+.sync-filter-input:focus {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  outline: none;
+}

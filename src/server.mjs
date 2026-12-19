@@ -32,7 +32,13 @@ import {
   readWorkspaceFile,
   revertWorkspaceFile,
 } from './workspace.mjs';
-import { extractExternalSessionContext } from './harvester.mjs';
+import {
+  detectCrossChatHandoffIntent,
+  extractExternalSessionContext,
+  findMatchingExternalSession,
+  readNativeAgentMemories,
+  searchExternalSessions,
+} from './harvester.mjs';
 import { createSessionWatcher } from './watcher.mjs';
 import {
   applyPatchToWorkspace,
@@ -736,6 +742,24 @@ export function createRelayServer({
           routing.agents = ['claude', 'codex', 'gemini'];
         }
 
+        // Natural-language cross-chat handoff ("from the antigravity ... chat, continue using claude code fable")
+        const crossChatIntent = detectCrossChatHandoffIntent(prompt);
+        let matchedExternalSession = null;
+        let matchedExternalContext = '';
+        if (crossChatIntent) {
+          if (crossChatIntent.targetAgent && routing.mode === 'single') {
+            routing.agents = [crossChatIntent.targetAgent];
+          }
+          if (crossChatIntent.targetModel) {
+            const targetAg = crossChatIntent.targetAgent || routing.agents[0];
+            if (targetAg) modelOverrides[targetAg] = crossChatIntent.targetModel;
+          }
+          matchedExternalSession = findMatchingExternalSession(store, crossChatIntent);
+          if (matchedExternalSession) {
+            matchedExternalContext = extractExternalSessionContext(matchedExternalSession, 12);
+          }
+        }
+
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache, no-transform',
@@ -766,6 +790,34 @@ export function createRelayServer({
           },
         });
         sendSse(res, 'user_turn', userTurn);
+
+        if (matchedExternalSession && matchedExternalContext) {
+          const fromPlatform = matchedExternalSession.source_platform;
+          const toPrimary = routing.agents[0] || 'claude';
+          const extSummary = `Pulled existing ${fromPlatform} chat "${matchedExternalSession.title}" -> ${toPrimary}`;
+          const extHandoffTurn = store.addTurn({
+            missionId,
+            role: 'handoff',
+            agent: fromPlatform,
+            mode: 'external_handoff',
+            content: extSummary,
+            metadata: {
+              fromAgent: fromPlatform,
+              toAgent: toPrimary,
+              externalSessionId: matchedExternalSession.id,
+              externalTitle: matchedExternalSession.title,
+              approxTokens: Math.ceil(matchedExternalContext.length / 4),
+              packet: {
+                protocol: 'relay-external-handoff/v1',
+                source_platform: fromPlatform,
+                source_title: matchedExternalSession.title,
+                external_id: matchedExternalSession.external_id,
+                imported_context: matchedExternalContext,
+              },
+            },
+          });
+          sendSse(res, 'handoff', extHandoffTurn);
+        }
 
         const runSingleStep = async (
           agentId,
@@ -999,7 +1051,10 @@ export function createRelayServer({
             await runSingleStep(ag, stepPrompt, i, routing.agents.length, false);
           }
         } else {
-          await runSingleStep(routing.agents[0], routing.cleanPrompt, 0, 1, false);
+          const effectivePrompt = matchedExternalContext
+            ? `${matchedExternalContext}\n\n---\nUser continuation request: ${routing.cleanPrompt}`
+            : routing.cleanPrompt;
+          await runSingleStep(routing.agents[0], effectivePrompt, 0, 1, false);
         }
 
         sendSse(res, 'done', { mission: store.getMission(missionId) });
@@ -1091,12 +1146,21 @@ export function createRelayServer({
         return sendJson(res, 200, resApply);
       }
 
-      // External sessions harvester
+      // External sessions harvester & native agent memories
       if (pathname === '/api/external-sessions' && req.method === 'GET') {
+        const q = url.searchParams.get('q') || '';
+        const platform = url.searchParams.get('platform') || null;
+        const sessions = q || platform
+          ? searchExternalSessions(store, q, { platform, limit: 60 })
+          : store.listExternalSessions(60);
         return sendJson(res, 200, {
-          sessions: store.listExternalSessions(40),
+          sessions,
           watcher: watcher.getStatus(),
         });
+      }
+
+      if (pathname === '/api/agent-memories' && req.method === 'GET') {
+        return sendJson(res, 200, { memories: readNativeAgentMemories() });
       }
 
       if (pathname === '/api/external-sessions/harvest' && req.method === 'POST') {

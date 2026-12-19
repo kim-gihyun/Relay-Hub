@@ -233,7 +233,7 @@ export function ensureDataDir() {
 
 export const DEFAULT_CONFIG = {
   modelCatalogVersion: 3,
-  updateRepo: '',
+  updateRepo: 'kim-gihyun/Relay-Hub',
   defaultWorkspace: process.cwd(),
   redactSecrets: true,
   exportMarkdownHandoffs: true,

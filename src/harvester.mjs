@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { openDb } from './db.mjs';
 import { scrubSecrets } from './scrubber.mjs';
@@ -27,6 +28,15 @@ function readTailLines(filePath, maxBytes = 64000) {
   }
 }
 
+function openReadOnlySqlite(dbPath) {
+  if (!fs.existsSync(dbPath)) return null;
+  try {
+    return new DatabaseSync(dbPath, { readOnly: true });
+  } catch {
+    return null;
+  }
+}
+
 function extractTextContent(content) {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -34,6 +44,8 @@ function extractTextContent(content) {
       .map((part) => {
         if (typeof part === 'string') return part;
         if (part?.type === 'text' && part.text) return part.text;
+        if (part?.type === 'input_text' && part.text) return part.text;
+        if (part?.type === 'output_text' && part.text) return part.text;
         return '';
       })
       .filter(Boolean)
@@ -42,10 +54,28 @@ function extractTextContent(content) {
   return '';
 }
 
+function loadClaudeHistoryTitles() {
+  const map = new Map();
+  const histPath = path.join(os.homedir(), '.claude', 'history.jsonl');
+  if (!fs.existsSync(histPath)) return map;
+  for (const line of readTailLines(histPath, 256000)) {
+    try {
+      const rec = JSON.parse(line);
+      if (rec.sessionId && rec.display && !map.has(rec.sessionId)) {
+        map.set(rec.sessionId, String(rec.display).replace(/\s+/g, ' ').trim().slice(0, 100));
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return map;
+}
+
 function scanClaudeCodeSessions(store) {
   const base = path.join(os.homedir(), '.claude', 'projects');
   if (!fs.existsSync(base)) return 0;
   let count = 0;
+  const historyTitles = loadClaudeHistoryTitles();
 
   let projectDirs = [];
   try {
@@ -54,7 +84,7 @@ function scanClaudeCodeSessions(store) {
     return 0;
   }
 
-  for (const dir of projectDirs.slice(0, 30)) {
+  for (const dir of projectDirs.slice(0, 40)) {
     const dirPath = path.join(base, dir.name);
     let files = [];
     try {
@@ -68,13 +98,13 @@ function scanClaudeCodeSessions(store) {
         })
         .filter(Boolean)
         .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(0, 5);
+        .slice(0, 10);
     } catch {
       continue;
     }
 
     for (const file of files) {
-      const lines = readTailLines(file.full, 48000);
+      const lines = readTailLines(file.full, 56000);
       let firstUser = '';
       let lastText = '';
       let turns = 0;
@@ -93,11 +123,12 @@ function scanClaudeCodeSessions(store) {
         }
       }
       if (!turns) continue;
-      const title = (firstUser || `Claude session ${file.name.replace('.jsonl', '')}`)
+      const sessionId = file.name.replace(/\.jsonl$/i, '');
+      const title = (historyTitles.get(sessionId) || firstUser || `Claude session ${sessionId.slice(0, 8)}`)
         .replace(/\s+/g, ' ')
         .trim()
-        .slice(0, 80);
-      const snippet = scrubSecrets(lastText.replace(/\s+/g, ' ').trim().slice(0, 220)).text;
+        .slice(0, 96);
+      const snippet = scrubSecrets(lastText.replace(/\s+/g, ' ').trim().slice(0, 260)).text;
       store.upsertExternalSession({
         sourcePlatform: 'claude-code',
         externalId: `${dir.name}/${file.name}`,
@@ -114,119 +145,292 @@ function scanClaudeCodeSessions(store) {
   return count;
 }
 
-function scanCodexSessions(store) {
-  const base = path.join(os.homedir(), '.codex', 'sessions');
-  if (!fs.existsSync(base)) return 0;
-  let count = 0;
-
-  const found = [];
-  function walk(dir, depth) {
-    if (depth > 4 || found.length > 30) return;
-    let entries = [];
+function loadCodexMemorySummaries() {
+  const summaries = new Map();
+  const home = os.homedir();
+  for (const name of ['memories_v2_1.sqlite', 'memories_1.sqlite']) {
+    const db = openReadOnlySqlite(path.join(home, '.codex', name));
+    if (!db) continue;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full, depth + 1);
-      else if (entry.name.endsWith('.jsonl')) {
-        const st = safeStat(full);
-        if (st) found.push({ name: entry.name, full, mtimeMs: st.mtimeMs });
+      const rows = db
+        .prepare(`SELECT thread_id, rollout_summary, raw_memory, rollout_slug FROM stage1_outputs`)
+        .all();
+      for (const r of rows) {
+        if (r.thread_id && !summaries.has(r.thread_id)) {
+          summaries.set(r.thread_id, {
+            summary: r.rollout_summary || '',
+            rawMemory: r.raw_memory || '',
+            slug: r.rollout_slug || '',
+          });
+        }
       }
+    } catch {
+      // ignore
+    } finally {
+      try {
+        db.close();
+      } catch {}
     }
   }
-  walk(base, 0);
+  return summaries;
+}
 
-  for (const file of found.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 15)) {
-    const lines = readTailLines(file.full, 48000);
-    let title = '';
-    let snippet = '';
-    let turns = 0;
-    for (const line of lines) {
+function scanCodexSessions(store) {
+  const home = os.homedir();
+  const codexDir = path.join(home, '.codex');
+  if (!fs.existsSync(codexDir)) return 0;
+
+  let count = 0;
+  const seen = new Set();
+  const memorySummaries = loadCodexMemorySummaries();
+
+  // 1. Primary: Codex native SQLite state database (threads table)
+  const stateDb = openReadOnlySqlite(path.join(codexDir, 'state_5.sqlite'));
+  if (stateDb) {
+    try {
+      const rows = stateDb
+        .prepare(
+          `SELECT id, rollout_path, updated_at, cwd, title
+           FROM threads
+           ORDER BY updated_at DESC
+           LIMIT 50`
+        )
+        .all();
+      for (const row of rows) {
+        if (!row.id) continue;
+        seen.add(row.id);
+        const mem = memorySummaries.get(row.id);
+        const snippetSrc =
+          mem?.summary || mem?.rawMemory || `Codex thread in ${row.cwd || 'workspace'}`;
+        const updatedMs =
+          row.updated_at > 1e12 ? row.updated_at : Number(row.updated_at || 0) * 1000;
+        store.upsertExternalSession({
+          sourcePlatform: 'codex',
+          externalId: row.id,
+          title: (row.title || mem?.slug || `Codex ${row.id.slice(0, 8)}`)
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 96),
+          workspacePath: row.cwd || '',
+          snippet: scrubSecrets(String(snippetSrc).replace(/\s+/g, ' ').trim().slice(0, 260)).text,
+          rawPath: row.rollout_path || '',
+          turnCount: 1,
+          lastActivityAt: updatedMs ? new Date(updatedMs).toISOString() : new Date().toISOString(),
+        });
+        count += 1;
+      }
+    } catch {
+      // ignore schema drift
+    } finally {
+      try {
+        stateDb.close();
+      } catch {}
+    }
+  }
+
+  // 2. Fallback/supplement: session_index.jsonl
+  const idxPath = path.join(codexDir, 'session_index.jsonl');
+  if (fs.existsSync(idxPath)) {
+    for (const line of readTailLines(idxPath, 128000).slice(-40)) {
       try {
         const rec = JSON.parse(line);
-        const text = extractTextContent(rec.payload?.content ?? rec.content ?? rec.text);
-        if (text) {
-          turns += 1;
-          if (!title) title = text.replace(/\s+/g, ' ').trim().slice(0, 80);
-          snippet = text;
-        }
+        if (!rec.id || seen.has(rec.id)) continue;
+        seen.add(rec.id);
+        const mem = memorySummaries.get(rec.id);
+        store.upsertExternalSession({
+          sourcePlatform: 'codex',
+          externalId: rec.id,
+          title: String(rec.thread_name || rec.title || `Codex ${rec.id.slice(0, 8)}`).slice(0, 96),
+          snippet: scrubSecrets(
+            String(mem?.summary || mem?.rawMemory || 'Codex session').replace(/\s+/g, ' ').trim().slice(0, 260)
+          ).text,
+          rawPath: '',
+          turnCount: 1,
+          lastActivityAt: rec.updated_at || new Date().toISOString(),
+        });
+        count += 1;
       } catch {
         // skip
       }
     }
-    if (!turns) continue;
-    store.upsertExternalSession({
-      sourcePlatform: 'codex',
-      externalId: file.name,
-      title: title || `Codex ${file.name}`,
-      snippet: scrubSecrets(snippet.replace(/\s+/g, ' ').trim().slice(0, 220)).text,
-      rawPath: file.full,
-      turnCount: turns,
-      lastActivityAt: new Date(file.mtimeMs).toISOString(),
-    });
-    count += 1;
+  }
+
+  // 3. Uncompressed .jsonl session files
+  const sessionsDir = path.join(codexDir, 'sessions');
+  if (fs.existsSync(sessionsDir)) {
+    const found = [];
+    function walk(dir, depth) {
+      if (depth > 4 || found.length > 35) return;
+      let entries = [];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full, depth + 1);
+        else if (entry.name.endsWith('.jsonl')) {
+          const st = safeStat(full);
+          if (st) found.push({ name: entry.name, full, mtimeMs: st.mtimeMs });
+        }
+      }
+    }
+    walk(sessionsDir, 0);
+
+    for (const file of found.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 15)) {
+      const idMatch = file.name.match(/([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$/i);
+      const extId = idMatch ? idMatch[1] : file.name;
+      if (seen.has(extId)) continue;
+      const lines = readTailLines(file.full, 48000);
+      let title = '';
+      let snippet = '';
+      let turns = 0;
+      for (const line of lines) {
+        try {
+          const rec = JSON.parse(line);
+          const text = extractTextContent(rec.payload?.content ?? rec.content ?? rec.text);
+          if (text) {
+            turns += 1;
+            if (!title) title = text.replace(/\s+/g, ' ').trim().slice(0, 96);
+            snippet = text;
+          }
+        } catch {
+          // skip
+        }
+      }
+      if (!turns) continue;
+      store.upsertExternalSession({
+        sourcePlatform: 'codex',
+        externalId: extId,
+        title: title || `Codex ${file.name}`,
+        snippet: scrubSecrets(snippet.replace(/\s+/g, ' ').trim().slice(0, 260)).text,
+        rawPath: file.full,
+        turnCount: turns,
+        lastActivityAt: new Date(file.mtimeMs).toISOString(),
+      });
+      count += 1;
+    }
   }
   return count;
 }
 
 function scanAntigravitySessions(store) {
-  const base = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
-  if (!fs.existsSync(base)) return 0;
+  const agyBase = path.join(os.homedir(), '.gemini', 'antigravity');
+  const brainBase = path.join(agyBase, 'brain');
+  if (!fs.existsSync(agyBase)) return 0;
+
   let count = 0;
+  const seen = new Set();
 
-  let convDirs = [];
-  try {
-    convDirs = fs
-      .readdirSync(base, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
-      .map((d) => {
-        const transcript = path.join(base, d.name, '.system_generated', 'logs', 'transcript.jsonl');
-        const st = safeStat(transcript);
-        return st ? { id: d.name, full: transcript, mtimeMs: st.mtimeMs } : null;
-      })
-      .filter(Boolean)
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, 15);
-  } catch {
-    return 0;
-  }
-
-  for (const conv of convDirs) {
-    const lines = readTailLines(conv.full, 48000);
-    let firstUser = '';
-    let lastText = '';
-    let turns = 0;
-    for (const line of lines) {
-      try {
-        const rec = JSON.parse(line);
-        const raw =
-          rec.user_request ||
-          rec.text ||
-          rec.content ||
-          (typeof rec.message === 'string' ? rec.message : extractTextContent(rec.message?.content));
-        if (raw && typeof raw === 'string') {
-          turns += 1;
-          if (!firstUser) firstUser = raw;
-          lastText = raw;
-        }
-      } catch {
-        // ignore
+  // 1. Primary: Antigravity native SQLite conversation_summaries.db (exact titles & previews!)
+  const summaryDb = openReadOnlySqlite(path.join(agyBase, 'conversation_summaries.db'));
+  if (summaryDb) {
+    try {
+      const rows = summaryDb
+        .prepare(
+          `SELECT conversation_id, title, preview, step_count, last_modified_time
+           FROM conversation_summaries
+           ORDER BY last_modified_time DESC
+           LIMIT 50`
+        )
+        .all();
+      for (const row of rows) {
+        if (!row.conversation_id) continue;
+        seen.add(row.conversation_id);
+        const transcriptPath = path.join(
+          brainBase,
+          row.conversation_id,
+          '.system_generated',
+          'logs',
+          'transcript.jsonl'
+        );
+        const rawPath = fs.existsSync(transcriptPath)
+          ? transcriptPath
+          : path.join(brainBase, row.conversation_id);
+        store.upsertExternalSession({
+          sourcePlatform: 'antigravity',
+          externalId: row.conversation_id,
+          title: String(row.title || `Antigravity ${row.conversation_id.slice(0, 8)}`)
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 96),
+          snippet: scrubSecrets(
+            String(row.preview || 'Antigravity conversation').replace(/\s+/g, ' ').trim().slice(0, 260)
+          ).text,
+          rawPath,
+          turnCount: Math.max(Number(row.step_count || 1), 1),
+          lastActivityAt: row.last_modified_time
+            ? new Date(row.last_modified_time).toISOString()
+            : new Date().toISOString(),
+        });
+        count += 1;
       }
+    } catch {
+      // fallback to brain directory scan
+    } finally {
+      try {
+        summaryDb.close();
+      } catch {}
     }
-    store.upsertExternalSession({
-      sourcePlatform: 'antigravity',
-      externalId: conv.id,
-      title: (firstUser || `Antigravity ${conv.id.slice(0, 8)}`).replace(/\s+/g, ' ').trim().slice(0, 80),
-      snippet: scrubSecrets((lastText || 'Antigravity conversation transcript').replace(/\s+/g, ' ').trim().slice(0, 220)).text,
-      rawPath: conv.full,
-      turnCount: Math.max(turns, 1),
-      lastActivityAt: new Date(conv.mtimeMs).toISOString(),
-    });
-    count += 1;
   }
+
+  // 2. Fallback / supplement: brain/<id>/.system_generated/logs/transcript.jsonl
+  if (fs.existsSync(brainBase)) {
+    let convDirs = [];
+    try {
+      convDirs = fs
+        .readdirSync(brainBase, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && !seen.has(d.name))
+        .map((d) => {
+          const transcript = path.join(brainBase, d.name, '.system_generated', 'logs', 'transcript.jsonl');
+          const st = safeStat(transcript);
+          return st ? { id: d.name, full: transcript, mtimeMs: st.mtimeMs } : null;
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, 20);
+    } catch {
+      convDirs = [];
+    }
+
+    for (const conv of convDirs) {
+      const lines = readTailLines(conv.full, 48000);
+      let firstUser = '';
+      let lastText = '';
+      let turns = 0;
+      for (const line of lines) {
+        try {
+          const rec = JSON.parse(line);
+          const raw =
+            rec.user_request ||
+            (rec.type === 'USER_INPUT' || rec.type === 'PLANNER_RESPONSE' ? rec.content : '') ||
+            rec.text ||
+            (typeof rec.message === 'string' ? rec.message : extractTextContent(rec.message?.content));
+          if (raw && typeof raw === 'string') {
+            turns += 1;
+            if (!firstUser && (rec.type === 'USER_INPUT' || rec.user_request)) firstUser = raw;
+            lastText = raw;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      store.upsertExternalSession({
+        sourcePlatform: 'antigravity',
+        externalId: conv.id,
+        title: (firstUser || `Antigravity ${conv.id.slice(0, 8)}`).replace(/\s+/g, ' ').trim().slice(0, 96),
+        snippet: scrubSecrets(
+          (lastText || 'Antigravity conversation transcript').replace(/\s+/g, ' ').trim().slice(0, 260)
+        ).text,
+        rawPath: conv.full,
+        turnCount: Math.max(turns, 1),
+        lastActivityAt: new Date(conv.mtimeMs).toISOString(),
+      });
+      count += 1;
+    }
+  }
+
   return count;
 }
 
@@ -255,7 +459,7 @@ function scanGeminiCliSessions(store) {
   }
   walk(base, 0);
 
-  for (const file of found.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 12)) {
+  for (const file of found.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 15)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(file.full, 'utf8'));
       const msgs = Array.isArray(parsed.messages) ? parsed.messages : [];
@@ -265,12 +469,12 @@ function scanGeminiCliSessions(store) {
       const title = extractTextContent(firstUser?.content || firstUser?.text || file.name)
         .replace(/\s+/g, ' ')
         .trim()
-        .slice(0, 80);
+        .slice(0, 96);
       const snippet = scrubSecrets(
         extractTextContent(lastMsg?.content || lastMsg?.text || '')
           .replace(/\s+/g, ' ')
           .trim()
-          .slice(0, 220)
+          .slice(0, 260)
       ).text;
       store.upsertExternalSession({
         sourcePlatform: 'gemini-cli',
@@ -289,6 +493,61 @@ function scanGeminiCliSessions(store) {
   return count;
 }
 
+/**
+ * Reads concise, secret-scrubbed digests of each agent's native persistent memory files
+ * (Claude Code CLAUDE.md + project memories, Codex MEMORY.md + AGENTS.md, Gemini GEMINI.md).
+ */
+export function readNativeAgentMemories({ maxPerSource = 1400 } = {}) {
+  const home = os.homedir();
+  const items = [];
+
+  const addFile = (agent, label, filePath) => {
+    if (!fs.existsSync(filePath)) return;
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8').trim();
+      if (!raw || raw.length < 8) return;
+      const scrubbed = scrubSecrets(raw.slice(0, maxPerSource)).text;
+      items.push({
+        agent,
+        label,
+        path: filePath,
+        excerpt: scrubbed,
+        truncated: raw.length > maxPerSource,
+      });
+    } catch {
+      // ignore unreadable
+    }
+  };
+
+  // Claude Code native memory & instructions
+  addFile('claude', 'CLAUDE.md', path.join(home, '.claude', 'CLAUDE.md'));
+  const claudeProjects = path.join(home, '.claude', 'projects');
+  if (fs.existsSync(claudeProjects)) {
+    try {
+      for (const d of fs.readdirSync(claudeProjects, { withFileTypes: true }).slice(0, 12)) {
+        if (!d.isDirectory()) continue;
+        const memDir = path.join(claudeProjects, d.name, 'memory');
+        if (!fs.existsSync(memDir)) continue;
+        for (const f of fs.readdirSync(memDir).filter((n) => n.endsWith('.md')).slice(0, 5)) {
+          addFile('claude', `Claude memory (${f})`, path.join(memDir, f));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Codex native memory & AGENTS.md
+  addFile('codex', 'Codex MEMORY.md', path.join(home, '.codex', 'memories', 'MEMORY.md'));
+  addFile('codex', 'Codex memory_summary.md', path.join(home, '.codex', 'memories', 'memory_summary.md'));
+  addFile('codex', 'Codex AGENTS.md', path.join(home, '.codex', 'AGENTS.md'));
+
+  // Gemini / Antigravity native memory
+  addFile('gemini', 'GEMINI.md', path.join(home, '.gemini', 'GEMINI.md'));
+
+  return items;
+}
+
 export function harvestExternalSessions(store) {
   const claudeCount = scanClaudeCodeSessions(store);
   const codexCount = scanCodexSessions(store);
@@ -300,39 +559,272 @@ export function harvestExternalSessions(store) {
     antigravity: antigravityCount,
     geminiCli: geminiCliCount,
     total: claudeCount + codexCount + antigravityCount + geminiCliCount,
-    sessions: store.listExternalSessions(40),
+    sessions: store.listExternalSessions(60),
   };
 }
 
-export function extractExternalSessionContext(session, maxTurns = 8) {
-  if (!session?.raw_path || !fs.existsSync(session.raw_path)) {
-    return `External ${session.source_platform} session "${session.title}": ${session.snippet}`;
-  }
-  const lines = readTailLines(session.raw_path, 48000);
-  const extracted = [];
-  for (const line of lines) {
-    try {
-      const rec = JSON.parse(line);
-      const role = rec.type || rec.role || rec.message?.role || 'entry';
-      const text =
-        extractTextContent(rec.message?.content ?? rec.payload?.content ?? rec.content) ||
-        rec.user_request ||
-        rec.text ||
-        '';
-      if (text && text.trim()) {
-        extracted.push(`[${role}]: ${text.replace(/\s+/g, ' ').trim().slice(0, 500)}`);
-      }
-    } catch {
-      // ignore
+export function extractExternalSessionContext(session, maxTurns = 12) {
+  if (!session) return '';
+  const sections = [];
+
+  // 1. If Codex thread, pull native rollout summary / raw memory from memories*.sqlite
+  if (session.source_platform === 'codex' && session.external_id) {
+    const memMap = loadCodexMemorySummaries();
+    const mem = memMap.get(session.external_id);
+    if (mem?.summary) {
+      sections.push(`### Codex Rollout Summary\n${mem.summary.slice(0, 2600)}`);
+    }
+    if (mem?.rawMemory) {
+      sections.push(`### Codex Thread Memory\n${mem.rawMemory.slice(0, 1600)}`);
     }
   }
-  const slice = extracted.slice(-maxTurns);
-  const body = slice.length
-    ? slice.join('\n')
+
+  // 2. If Antigravity conversation, check for markdown artifacts in brain/<id>/
+  if (session.source_platform === 'antigravity' && session.external_id) {
+    const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', session.external_id);
+    if (fs.existsSync(brainDir)) {
+      try {
+        const mdFiles = fs
+          .readdirSync(brainDir)
+          .filter((f) => f.endsWith('.md'))
+          .slice(0, 3);
+        for (const f of mdFiles) {
+          const content = fs.readFileSync(path.join(brainDir, f), 'utf8').trim();
+          if (content) {
+            sections.push(`### Antigravity Artifact (${f})\n${content.slice(0, 1800)}`);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 3. Parse JSONL / JSON transcript if readable
+  if (session.raw_path && fs.existsSync(session.raw_path) && !session.raw_path.endsWith('.zst')) {
+    const st = safeStat(session.raw_path);
+    if (st?.isFile()) {
+      if (session.raw_path.endsWith('.json')) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(session.raw_path, 'utf8'));
+          const msgs = Array.isArray(parsed.messages) ? parsed.messages : [];
+          const extracted = msgs
+            .slice(-maxTurns)
+            .map((m) => `[${m.type || m.role || 'entry'}]: ${extractTextContent(m.content || m.text).slice(0, 600)}`)
+            .filter(Boolean);
+          if (extracted.length) sections.push(`### Recent Turns\n${extracted.join('\n')}`);
+        } catch {
+          // ignore
+        }
+      } else {
+        const lines = readTailLines(session.raw_path, 96000);
+        const extracted = [];
+        for (const line of lines) {
+          try {
+            const rec = JSON.parse(line);
+            const rawType = rec.type || rec.role || rec.message?.role || 'entry';
+            // Skip low-signal tool noise in Antigravity transcripts; keep USER_INPUT & PLANNER_RESPONSE
+            if (
+              session.source_platform === 'antigravity' &&
+              rawType !== 'USER_INPUT' &&
+              rawType !== 'PLANNER_RESPONSE' &&
+              !rec.user_request
+            ) {
+              continue;
+            }
+            const roleLabel =
+              rawType === 'USER_INPUT'
+                ? 'user'
+                : rawType === 'PLANNER_RESPONSE'
+                  ? 'antigravity'
+                  : rawType;
+            const text =
+              extractTextContent(rec.message?.content ?? rec.payload?.content ?? rec.content) ||
+              rec.user_request ||
+              rec.text ||
+              '';
+            if (text && text.trim()) {
+              extracted.push(`[${roleLabel}]: ${text.replace(/\s+/g, ' ').trim().slice(0, 650)}`);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        const slice = extracted.slice(-maxTurns);
+        if (slice.length) sections.push(`### Recent Transcript\n${slice.join('\n')}`);
+      }
+    }
+  }
+
+  const body = sections.length
+    ? sections.join('\n\n')
     : session.snippet || '(No readable text entries found.)';
+
   return scrubSecrets(
     `Imported context from ${session.source_platform} ("${session.title}"):\n\n${body}`
   ).text;
+}
+
+const STOP_WORDS = new Set([
+  'the', 'a', 'an', 'in', 'on', 'of', 'to', 'for', 'and', 'or', 'my', 'our', 'from', 'with',
+  'using', 'use', 'continue', 'resume', 'pick', 'up', 'where', 'left', 'off', 'chat', 'session',
+  'conversation', 'thread', 'please', 'can', 'you', 'now', 'into', 'this', 'that', 'smth', 'like',
+  'antigravity', 'claude', 'code', 'codex', 'chatgpt', 'gemini', 'relay', 'relayhub',
+  'opus', 'sonnet', 'haiku', 'fable', 'astra', 'sol', 'terra', 'luna', 'neon', 'carbon', 'hydrogen',
+]);
+
+const MODEL_HINTS = [
+  { re: /\bfable\b/i, agent: 'claude', model: 'claude-fable-5-2' },
+  { re: /\bopus\b/i, agent: 'claude', model: 'claude-opus-5-5' },
+  { re: /\bsonnet\b/i, agent: 'claude', model: 'claude-sonnet-5-5' },
+  { re: /\bhaiku\b/i, agent: 'claude', model: 'claude-haiku-5-5' },
+  { re: /\bastra\b/i, agent: 'codex', model: 'gpt-6.3-astra' },
+  { re: /\bsol\b/i, agent: 'codex', model: 'gpt-6.2-sol' },
+  { re: /\bterra\b/i, agent: 'codex', model: 'gpt-6.1-terra' },
+  { re: /\bluna\b/i, agent: 'codex', model: 'gpt-6-luna' },
+  { re: /\bneon\b/i, agent: 'gemini', model: 'gemini-4-neon' },
+  { re: /\bcarbon\b/i, agent: 'gemini', model: 'gemini-4-carbon' },
+  { re: /\bhydrogen\b/i, agent: 'gemini', model: 'gemini-4-hydrogen' },
+  { re: /\bargon\b/i, agent: 'gemini', model: 'gemini-4-argon' },
+];
+
+function normalizeSourcePlatform(text) {
+  const low = String(text || '').toLowerCase();
+  if (/antigravity/.test(low)) return 'antigravity';
+  if (/claude/.test(low)) return 'claude-code';
+  if (/codex|chatgpt/.test(low)) return 'codex';
+  if (/gemini/.test(low)) return 'gemini-cli';
+  return null;
+}
+
+/**
+ * Detects natural-language cross-chat handoff prompts such as:
+ *   "from the antigravity multiagent ai platform chat, continue using claude code fable"
+ *   "/continue antigravity multiagent"
+ */
+export function detectCrossChatHandoffIntent(rawPrompt) {
+  const prompt = String(rawPrompt || '').trim();
+  if (!prompt) return null;
+
+  // Explicit /continue <query>
+  const slashContinue = prompt.match(/^\/continue\s+([\s\S]+)$/i);
+  const naturalMatch =
+    !slashContinue &&
+    /(?:^|\b)(?:from\s+(?:the\s+|my\s+)?[\w\s-]{2,70}?(?:chat|session|conversation|thread)|(?:continue|resume|pick\s+up)\s+(?:from|where)\b)/i.test(
+      prompt
+    );
+
+  if (!slashContinue && !naturalMatch) return null;
+
+  // Split into source reference part vs target instruction part if "continue using/with ..." appears
+  let sourceSegment = slashContinue ? slashContinue[1] : prompt;
+  let targetSegment = '';
+  const continueSplit = sourceSegment.match(/\b(?:continue|resume|switch|hand\s*off)\b([\s\S]*)$/i);
+  if (continueSplit && !slashContinue) {
+    const idx = continueSplit.index;
+    if (idx > 6) {
+      sourceSegment = prompt.slice(0, idx);
+      targetSegment = prompt.slice(idx);
+    } else {
+      targetSegment = prompt;
+    }
+  }
+
+  const sourcePlatform = normalizeSourcePlatform(sourceSegment);
+
+  // Detect target agent & model from the target clause (e.g. "continue using claude code fable")
+  let targetAgent = null;
+  let targetModel = null;
+  const targetClause = targetSegment || prompt;
+  const targetClauseMatch = targetClause.match(/\b(?:using|with|in|to|via)\s+([a-z0-9._\s-]{2,40})/i);
+  const inspectForTarget = targetClauseMatch ? targetClauseMatch[1] : targetSegment;
+
+  if (inspectForTarget) {
+    for (const hint of MODEL_HINTS) {
+      if (hint.re.test(inspectForTarget)) {
+        targetAgent = hint.agent;
+        targetModel = hint.model;
+        break;
+      }
+    }
+    if (!targetAgent) {
+      if (/\bclaude\b/i.test(inspectForTarget)) targetAgent = 'claude';
+      else if (/\bcodex\b|\bchatgpt\b|\bgpt\b/i.test(inspectForTarget)) targetAgent = 'codex';
+      else if (/\bgemini\b|\bantigravity\b/i.test(inspectForTarget)) targetAgent = 'gemini';
+    }
+  }
+
+  const tokens = sourceSegment
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+
+  return {
+    sourcePlatform,
+    queryTokens: tokens,
+    rawQuery: tokens.join(' '),
+    targetAgent,
+    targetModel,
+  };
+}
+
+export function searchExternalSessions(store, query = '', { platform = null, limit = 20 } = {}) {
+  let sessions = store.listExternalSessions(80);
+  if (!sessions.length) {
+    harvestExternalSessions(store);
+    sessions = store.listExternalSessions(80);
+  }
+  const tokens = String(query || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+
+  const scored = sessions
+    .filter((s) => !platform || s.source_platform === platform)
+    .map((s) => {
+      if (!tokens.length) return { session: s, score: 1 };
+      const titleLow = String(s.title || '').toLowerCase();
+      const snipLow = String(s.snippet || '').toLowerCase();
+      const wsLow = String(s.workspace_path || '').toLowerCase();
+      let score = 0;
+      for (const tok of tokens) {
+        if (titleLow.includes(tok)) score += 4;
+        else if (wsLow.includes(tok)) score += 2;
+        else if (snipLow.includes(tok)) score += 1.5;
+      }
+      return { session: s, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || String(b.session.last_activity_at || '').localeCompare(String(a.session.last_activity_at || '')));
+
+  return scored.slice(0, limit).map((x) => ({ ...x.session, matchScore: x.score }));
+}
+
+export function findMatchingExternalSession(store, intent) {
+  if (!intent) return null;
+  let hits = searchExternalSessions(store, intent.rawQuery, {
+    platform: intent.sourcePlatform,
+    limit: 5,
+  });
+  if (!hits.length && intent.sourcePlatform) {
+    // Refresh harvest once in case a brand-new chat just happened in Antigravity/Claude/Codex
+    harvestExternalSessions(store);
+    hits = searchExternalSessions(store, intent.rawQuery, {
+      platform: intent.sourcePlatform,
+      limit: 5,
+    });
+  }
+  // If user mentioned platform but no specific title keywords matched, grab the latest chat on that platform
+  if (!hits.length && intent.sourcePlatform && !intent.queryTokens.length) {
+    hits = searchExternalSessions(store, '', { platform: intent.sourcePlatform, limit: 1 });
+  }
+  // If no platform match, try across all platforms
+  if (!hits.length && intent.queryTokens.length) {
+    hits = searchExternalSessions(store, intent.rawQuery, { platform: null, limit: 3 });
+  }
+  return hits[0] || null;
 }
 
 const isMain =
@@ -340,6 +832,18 @@ const isMain =
 if (isMain) {
   const store = openDb();
   const res = harvestExternalSessions(store);
-  console.log(JSON.stringify({ claudeCode: res.claudeCode, codex: res.codex, antigravity: res.antigravity, total: res.total }, null, 2));
+  console.log(
+    JSON.stringify(
+      {
+        claudeCode: res.claudeCode,
+        codex: res.codex,
+        antigravity: res.antigravity,
+        geminiCli: res.geminiCli,
+        total: res.total,
+      },
+      null,
+      2
+    )
+  );
   store.close();
 }

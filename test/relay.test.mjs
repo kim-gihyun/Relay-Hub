@@ -12,7 +12,8 @@ import { handleMcpRequest } from '../src/mcp-server.mjs';
 import { createRelayServer } from '../src/server.mjs';
 import { encryptSecret, decryptSecret } from '../src/crypto-store.mjs';
 import { compareSemver } from '../src/updater.mjs';
-import { CONFIG_PATH, DATA_DIR, loadConfig, saveConfig } from '../src/config.mjs';
+import { detectCrossChatHandoffIntent } from '../src/harvester.mjs';
+import { CONFIG_PATH, DATA_DIR, DEFAULT_CONFIG, loadConfig, saveConfig } from '../src/config.mjs';
 
 function makeTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-test-'));
@@ -443,7 +444,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     });
     assert.equal(localStatus.status, 200);
     const localStatusJson = await localStatus.json();
-    assert.equal(localStatusJson.version, '0.4.0');
+    assert.equal(localStatusJson.version, '0.4.1');
 
     // Web Bridge endpoint still allows ChatGPT/Claude/Gemini web origins
     const bridgeOk = await fetch(`${started.url}/api/bridge/status`, {
@@ -455,12 +456,13 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     const diagRes = await fetch(`${started.url}/api/diagnostics`);
     assert.equal(diagRes.status, 200);
     const diag = await diagRes.json();
-    assert.equal(diag.version, '0.4.0');
+    assert.equal(diag.version, '0.4.1');
     assert.equal(diag.agents.length, 3);
     assert.ok(Array.isArray(diag.mcpApps));
 
-    // Unconfigured update check returns gracefully
-    const updRes = await fetch(`${started.url}/api/update/check?repo=`);
+    // Unconfigured update check returns gracefully (default updateRepo is kim-gihyun/Relay-Hub)
+    assert.equal(DEFAULT_CONFIG.updateRepo, 'kim-gihyun/Relay-Hub');
+    const updRes = await fetch(`${started.url}/api/update/check?repo=invalid`);
     assert.equal(updRes.status, 200);
     const upd = await updRes.json();
     assert.equal(upd.updateAvailable, false);
@@ -491,6 +493,92 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
   } finally {
     await relay.stop();
     await new Promise((resolve) => blocker.close(resolve));
+    cleanup();
+  }
+});
+
+test('v0.4.1: Natural-language cross-chat handoff pulls existing Antigravity/Codex/Claude chats and switches model automatically', async () => {
+  const intent = detectCrossChatHandoffIntent(
+    'from the antigravity multiagent ai platform chat, continue using claude code fable'
+  );
+  assert.ok(intent);
+  assert.equal(intent.sourcePlatform, 'antigravity');
+  assert.equal(intent.targetAgent, 'claude');
+  assert.equal(intent.targetModel, 'claude-fable-5-2');
+  assert.ok(intent.queryTokens.includes('multiagent'));
+
+  const { store, cleanup } = makeTempDb();
+  store.upsertExternalSession({
+    sourcePlatform: 'antigravity',
+    externalId: 'conv-multiagent-demo',
+    title: 'Multiagent AI Platform Architecture',
+    snippet: 'Built shared SQLite memory hub, MCP bridge, and desktop launcher.',
+    rawPath: '',
+    turnCount: 14,
+    lastActivityAt: new Date().toISOString(),
+  });
+
+  // Verify MCP search_external_chats & read_agent_memories tools
+  const mcpSearch = handleMcpRequest(store, {
+    id: 21,
+    method: 'tools/call',
+    params: {
+      name: 'search_external_chats',
+      arguments: { query: 'multiagent platform', platform: 'antigravity', include_transcript: true },
+    },
+  });
+  const mcpSearchJson = JSON.parse(mcpSearch.result.content[0].text);
+  assert.equal(mcpSearchJson.matches[0].title, 'Multiagent AI Platform Architecture');
+  assert.ok(mcpSearchJson.topTranscript.includes('SQLite memory hub'));
+
+  const relay = createRelayServer({ store, port: 0, host: '127.0.0.1', enableWatcher: false });
+  const { url } = await relay.start();
+  try {
+    await fetch(`${url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agents: { claude: { mode: 'sim' }, codex: { mode: 'sim' }, gemini: { mode: 'sim' } } }),
+    });
+
+    const { mission } = await (
+      await fetch(`${url}/api/missions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Cross-Chat Resume Test' }),
+      })
+    ).json();
+
+    const chatRes = await fetch(`${url}/api/missions/${mission.id}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agents: ['gemini'],
+        prompt: 'from the antigravity multiagent ai platform chat, continue using claude code fable',
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    const sse = await chatRes.text();
+    assert.ok(sse.includes('event: handoff'));
+    assert.ok(sse.includes('Multiagent AI Platform Architecture'));
+
+    const detail = await (await fetch(`${url}/api/missions/${mission.id}`)).json();
+    const assist = detail.turns.find((t) => t.role === 'assistant');
+    assert.equal(assist.agent, 'claude');
+    assert.ok(assist.model.includes('claude-fable-5-2'));
+
+    // Native agent memories endpoint works cleanly
+    const memRes = await fetch(`${url}/api/agent-memories`);
+    assert.equal(memRes.status, 200);
+    const memJson = await memRes.json();
+    assert.ok(Array.isArray(memJson.memories));
+
+    await fetch(`${url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agents: { claude: { mode: 'auto' }, codex: { mode: 'auto' }, gemini: { mode: 'auto' } } }),
+    });
+  } finally {
+    await relay.stop();
     cleanup();
   }
 });

@@ -5,6 +5,11 @@ import { pathToFileURL } from 'node:url';
 import { openDb } from './db.mjs';
 import { compileHandoffPacket, exportWorkspaceContextFiles, formatHandoffPrompt } from './handoff.mjs';
 import { loadConfig } from './config.mjs';
+import {
+  extractExternalSessionContext,
+  readNativeAgentMemories,
+  searchExternalSessions,
+} from './harvester.mjs';
 
 const SERVER_INFO = {
   name: 'relay-hub',
@@ -161,6 +166,35 @@ const TOOLS = [
         pinned: { type: 'boolean', description: 'Pin to always include in Handoff Packets.' },
       },
       required: ['content'],
+    },
+  },
+  {
+    name: 'search_external_chats',
+    description:
+      'Search existing local chat databases across Antigravity, Claude Code, Codex, and Gemini CLI, optionally returning the full extracted transcript/summary of the top matching chat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Keywords or title fragment of the chat to find.' },
+        platform: {
+          type: 'string',
+          enum: ['antigravity', 'claude-code', 'codex', 'gemini-cli'],
+          description: 'Optional source platform filter.',
+        },
+        include_transcript: {
+          type: 'boolean',
+          description: 'If true, include extracted transcript/summary for the top match.',
+        },
+      },
+    },
+  },
+  {
+    name: 'read_agent_memories',
+    description:
+      'Read secret-scrubbed digests of each agent platform native memory files (Claude CLAUDE.md + project memories, Codex MEMORY.md + AGENTS.md, Gemini GEMINI.md).',
+    inputSchema: {
+      type: 'object',
+      properties: {},
     },
   },
 ];
@@ -473,6 +507,30 @@ function executeTool(store, name, args) {
         pinned: Boolean(args.pinned),
       });
       return JSON.stringify(mem, null, 2);
+    }
+
+    case 'search_external_chats': {
+      const hits = searchExternalSessions(store, args.query || '', {
+        platform: args.platform || null,
+        limit: 12,
+      });
+      const result = {
+        matches: hits.map((h) => ({
+          id: h.id,
+          platform: h.source_platform,
+          title: h.title,
+          snippet: h.snippet,
+          lastActivityAt: h.last_activity_at,
+        })),
+      };
+      if (args.include_transcript && hits[0]) {
+        result.topTranscript = extractExternalSessionContext(hits[0], 12);
+      }
+      return JSON.stringify(result, null, 2);
+    }
+
+    case 'read_agent_memories': {
+      return JSON.stringify({ memories: readNativeAgentMemories() }, null, 2);
     }
 
     default:

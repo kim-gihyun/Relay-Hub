@@ -2,6 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { scrubObject, scrubSecrets } from './scrubber.mjs';
 import { inspectWorkspace, readWorkspaceFile } from './workspace.mjs';
+import { readNativeAgentMemories } from './harvester.mjs';
+
+let cachedNativeMems = { at: 0, items: [] };
+function getNativeMemoriesCached() {
+  const now = Date.now();
+  if (now - cachedNativeMems.at > 60000) {
+    cachedNativeMems = { at: now, items: readNativeAgentMemories({ maxPerSource: 650 }).slice(0, 6) };
+  }
+  return cachedNativeMems.items;
+}
 
 function compactText(text, maxLen = 420) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
@@ -86,6 +96,11 @@ export function compileHandoffPacket(
     open_tasks: openTasks,
     constraints_and_preferences: constraints,
     known_facts: facts,
+    native_agent_memories: getNativeMemoriesCached().map((m) => ({
+      agent: m.agent,
+      label: m.label,
+      excerpt: compactText(m.excerpt, 480),
+    })),
     workspace_snapshot: {
       workspace_path: workspaceInfo.workspacePath,
       is_git_repo: workspaceInfo.isGitRepo,
@@ -146,6 +161,12 @@ export function formatHandoffPrompt(packet, userPrompt) {
   if (packet.known_facts?.length) {
     lines.push('', '## Known Project Facts');
     for (const f of packet.known_facts) lines.push(`- ${f}`);
+  }
+  if (packet.native_agent_memories?.length) {
+    lines.push('', '## Native Agent Memories (Claude / Codex / Gemini)');
+    for (const m of packet.native_agent_memories) {
+      lines.push(`- [${m.agent} · ${m.label}]: ${m.excerpt}`);
+    }
   }
   if (packet.workspace_snapshot?.workspace_path) {
     lines.push('', '## Workspace Snapshot');

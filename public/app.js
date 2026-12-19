@@ -198,6 +198,7 @@ const el = {
   gitModifiedList: document.getElementById('git-modified-list'),
   workspaceFileList: document.getElementById('workspace-file-list'),
   btnHarvest: document.getElementById('btn-harvest'),
+  externalSessionFilter: document.getElementById('external-session-filter'),
   watcherStatusText: document.getElementById('watcher-status-text'),
   externalSessionList: document.getElementById('external-session-list'),
   snippetExtensionPath: document.getElementById('snippet-extension-path'),
@@ -732,18 +733,31 @@ function renderWorkspace() {
 }
 
 function renderExternalSessions() {
-  if (!state.externalSessions.length) {
+  const filterQ = (el.externalSessionFilter?.value || '').trim().toLowerCase();
+  const list = filterQ
+    ? state.externalSessions.filter(
+        (s) =>
+          String(s.title || '').toLowerCase().includes(filterQ) ||
+          String(s.source_platform || '').toLowerCase().includes(filterQ) ||
+          String(s.snippet || '').toLowerCase().includes(filterQ)
+      )
+    : state.externalSessions;
+
+  if (!list.length) {
     el.externalSessionList.innerHTML = '<div class="empty-note">—</div>';
     return;
   }
-  el.externalSessionList.innerHTML = state.externalSessions
-    .slice(0, 12)
+  el.externalSessionList.innerHTML = list
+    .slice(0, 20)
     .map(
       (s) => `
       <div class="session-item">
         <div class="session-item-head">
           <span class="tag">${escapeHtml(s.source_platform)}</span>
-          <button class="link-btn" data-pull-session="${s.id}">Pull</button>
+          <span class="mini-actions">
+            <button class="link-btn" data-pull-session="${s.id}" title="Import into current thread">Pull</button>
+            <button class="link-btn" data-continue-session="${s.id}" title="Pull and continue with selected agent">Continue &rarr;</button>
+          </span>
         </div>
         <div class="memory-content">${escapeHtml(s.title)}</div>
       </div>
@@ -1425,7 +1439,27 @@ el.btnHarvest.addEventListener('click', async () => {
   }
 });
 
+el.externalSessionFilter?.addEventListener('input', () => renderExternalSessions());
+
 el.externalSessionList.addEventListener('click', async (e) => {
+  const contBtn = e.target.closest('[data-continue-session]');
+  if (contBtn && state.activeMissionId) {
+    try {
+      const { turn } = await api(`/api/external-sessions/${encodeURIComponent(contBtn.dataset.continueSession)}/pull`, {
+        method: 'POST',
+        body: JSON.stringify({ missionId: state.activeMissionId }),
+      });
+      state.turns.push(turn);
+      el.chatStream.appendChild(renderTurnElement(turn));
+      el.chatStream.scrollTop = el.chatStream.scrollHeight;
+      showToast(`Continuing with ${AGENT_META[state.selectedAgent]?.short || state.selectedAgent}...`);
+      await sendMessage('Continue directly from the imported session context above and carry out the next step.');
+    } catch (err) {
+      showToast(`Continue failed: ${err.message}`);
+    }
+    return;
+  }
+
   const btn = e.target.closest('[data-pull-session]');
   if (!btn || !state.activeMissionId) return;
   try {
