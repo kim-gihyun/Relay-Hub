@@ -1,0 +1,497 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import { openDb } from '../src/db.mjs';
+import { scrubSecrets } from '../src/scrubber.mjs';
+import { compileHandoffPacket } from '../src/handoff.mjs';
+import { handleMcpRequest } from '../src/mcp-server.mjs';
+import { createRelayServer } from '../src/server.mjs';
+import { encryptSecret, decryptSecret } from '../src/crypto-store.mjs';
+import { compareSemver } from '../src/updater.mjs';
+import { CONFIG_PATH, DATA_DIR, loadConfig, saveConfig } from '../src/config.mjs';
+
+function makeTempDb() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-test-'));
+  const dbPath = path.join(dir, 'test.db');
+  const store = openDb(dbPath);
+  return {
+    store,
+    cleanup() {
+      try {
+        store.close();
+      } catch {
+        // ignore
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('Secret scrubber redacts OpenAI, Anthropic, Google, and Bearer secrets', () => {
+  const sample =
+    'Keys: sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456, sk-proj-abcdefghijklmnopqrstuvwxyz123456, AIzaSyD1234567890abcdefghijklmnopqrs, Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload';
+  const res = scrubSecrets(sample);
+  assert.equal(res.redactedCount, 4);
+  assert.ok(!res.text.includes('sk-ant-'));
+  assert.ok(!res.text.includes('sk-proj-'));
+  assert.ok(!res.text.includes('AIzaSyD'));
+  assert.ok(res.text.includes('[REDACTED_ANTHROPIC_KEY]'));
+  assert.ok(res.text.includes('[REDACTED_OPENAI_KEY]'));
+  assert.ok(res.text.includes('[REDACTED_GOOGLE_API_KEY]'));
+  assert.ok(res.text.includes('Bearer [REDACTED_BEARER_TOKEN]'));
+});
+
+test('SQLite store supports missions, turns, memories, and FTS5 search', () => {
+  const { store, cleanup } = makeTempDb();
+  try {
+    const m = store.createMission({ title: 'OAuth Refactor', objective: 'Move to OAuth2' });
+    store.addTurn({
+      missionId: m.id,
+      role: 'assistant',
+      agent: 'claude',
+      content: 'Implemented PKCE authorization callback and token rotation.',
+    });
+    store.addMemory({
+      scope: 'mission',
+      missionId: m.id,
+      category: 'decision',
+      content: 'Encrypt refresh tokens with AES-256-GCM.',
+      sourceAgent: 'claude',
+      pinned: true,
+    });
+
+    const chatHits = store.searchTurns('PKCE rotation');
+    assert.equal(chatHits.length, 1);
+    assert.equal(chatHits[0].agent, 'claude');
+
+    const memHits = store.searchMemories('AES');
+    assert.equal(memHits.length, 1);
+    assert.equal(memHits[0].pinned, 1);
+
+    const compiled = compileHandoffPacket(store, m, { fromAgent: 'claude', toAgent: 'codex' });
+    assert.equal(compiled.packet.from_agent, 'claude');
+    assert.equal(compiled.packet.to_agent, 'codex');
+    assert.equal(compiled.packet.pinned_decisions.length, 1);
+    assert.equal(compiled.packet.recent_turns.length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('Phase 1 MCP JSON-RPC protocol lists tools, saves/reads handoffs, and searches chats', () => {
+  const { store, cleanup } = makeTempDb();
+  try {
+    const initRes = handleMcpRequest(store, { id: 1, method: 'initialize', params: {} });
+    assert.equal(initRes.result.serverInfo.name, 'relay-hub');
+
+    const listRes = handleMcpRequest(store, { id: 2, method: 'tools/list' });
+    assert.ok(listRes.result.tools.some((t) => t.name === 'get_handoff'));
+    assert.ok(listRes.result.tools.some((t) => t.name === 'save_handoff'));
+
+    const createRes = handleMcpRequest(store, {
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'create_mission', arguments: { title: 'MCP Sync Test', objective: 'Verify handoff' } },
+    });
+    const created = JSON.parse(createRes.result.content[0].text);
+
+    handleMcpRequest(store, {
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'save_handoff',
+        arguments: {
+          mission_id: created.id,
+          from_agent: 'antigravity',
+          to_agent: 'claude',
+          summary: 'Designed database schema and API contracts.',
+          decisions: ['Use SQLite WAL mode for concurrent MCP access'],
+          next_steps: ['Implement SSE streaming endpoint'],
+        },
+      },
+    });
+
+    const getRes = handleMcpRequest(store, {
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'get_handoff', arguments: { mission_id: created.id, to_agent: 'claude' } },
+    });
+    const handoffText = getRes.result.content[0].text;
+    assert.ok(handoffText.includes('SQLite WAL mode'));
+    assert.ok(handoffText.includes('Implement SSE streaming endpoint'));
+
+    const resRead = handleMcpRequest(store, {
+      id: 6,
+      method: 'resources/read',
+      params: { uri: `relay://mission/${created.id}/handoff` },
+    });
+    assert.ok(resRead.result.contents[0].text.includes('MCP Sync Test'));
+  } finally {
+    cleanup();
+  }
+});
+
+test('Phase 2 HTTP + SSE server executes /chain cross-agent handoffs end-to-end', async () => {
+  const { store, cleanup } = makeTempDb();
+  const relay = createRelayServer({ store, port: 0, host: '127.0.0.1' });
+  const { url } = await relay.start();
+
+  try {
+    const statusRes = await fetch(`${url}/api/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.ok, true);
+    assert.ok(statusJson.mcp.claudeCodeCommand.includes('relay-hub'));
+
+    const htmlRes = await fetch(`${url}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('Relay'));
+    assert.equal((await fetch(`${url}/styles.css`)).status, 200);
+    assert.equal((await fetch(`${url}/app.js`)).status, 200);
+    assert.equal((await fetch(`${url}/particles.js`)).status, 200);
+
+    // Force simulator mode for deterministic offline test execution
+    await fetch(`${url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agents: {
+          claude: { mode: 'sim' },
+          codex: { mode: 'sim' },
+          gemini: { mode: 'sim' },
+        },
+      }),
+    });
+
+    const mRes = await fetch(`${url}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Chain E2E Test', objective: 'Test 3-agent handoff' }),
+    });
+    const { mission } = await mRes.json();
+
+    const chatRes = await fetch(`${url}/api/missions/${mission.id}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        prompt: '/chain @gemini -> @claude -> @codex Plan and review the auth module',
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    const sseText = await chatRes.text();
+    assert.ok(sseText.includes('event: user_turn'));
+    assert.ok(sseText.includes('event: handoff'));
+    assert.ok(sseText.includes('event: agent_done'));
+    assert.ok(sseText.includes('event: done'));
+
+    const detailRes = await fetch(`${url}/api/missions/${mission.id}`);
+    const detail = await detailRes.json();
+    const assistantAgents = detail.turns.filter((t) => t.role === 'assistant').map((t) => t.agent);
+    assert.deepEqual(assistantAgents, ['gemini', 'claude', 'codex']);
+    assert.ok(detail.handoffs.length >= 2, 'Expected handoffs between gemini->claude and claude->codex');
+    assert.ok(detail.memories.length >= 1, 'Expected auto-extracted shared memories');
+
+    // Restore default auto mode after test
+    await fetch(`${url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agents: {
+          claude: { mode: 'auto' },
+          codex: { mode: 'auto' },
+          gemini: { mode: 'auto' },
+        },
+      }),
+    });
+  } finally {
+    await relay.stop();
+    cleanup();
+  }
+});
+
+test('Phase 1 MCP stdio subprocess responds to initialize and tools/list over stdin/stdout', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-stdio-'));
+  try {
+    const child = spawn(process.execPath, ['src/mcp-server.mjs'], {
+      cwd: path.resolve('c:/Users/kimgi/Documents/relay-hub'),
+      env: { ...process.env, RELAY_DATA_DIR: tmpDir },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const lines = [];
+    const done = new Promise((resolve, reject) => {
+      let buf = '';
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const parts = buf.split('\n');
+        buf = parts.pop() || '';
+        for (const p of parts) {
+          if (p.trim()) lines.push(JSON.parse(p));
+        }
+        if (lines.length >= 2) {
+          child.stdin.end();
+        }
+      });
+      child.on('close', () => resolve());
+      child.on('error', reject);
+      setTimeout(() => reject(new Error('MCP stdio timeout')), 5000);
+    });
+
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
+    await done;
+
+    assert.equal(lines[0].result.serverInfo.name, 'relay-hub');
+    assert.ok(lines[1].result.tools.length >= 9);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Phase 3 & 4: Web Bridge APIs (status, ingest, handoff) and @auto routing work end-to-end', async () => {
+  const { store, cleanup } = makeTempDb();
+  const relay = createRelayServer({ store, port: 0, host: '127.0.0.1', enableWatcher: false });
+  const { url } = await relay.start();
+
+  try {
+    const bStatus = await (await fetch(`${url}/api/bridge/status`)).json();
+    assert.equal(bStatus.ok, true);
+    assert.ok(bStatus.activeMission);
+
+    // Ingest a simulated ChatGPT web conversation with a secret to verify scrubbing
+    const ingestRes = await fetch(`${url}/api/bridge/ingest`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sourcePlatform: 'chatgpt',
+        title: 'Pricing Model Brainstorm',
+        url: 'https://chatgpt.com/c/demo',
+        missionId: bStatus.activeMission.id,
+        turns: [
+          { role: 'user', content: 'Draft a subscription pricing page using key sk-proj-abcdefghijklmnopqrstuvwxyz123456' },
+          { role: 'assistant', content: 'Recommended 3 tiers with transparent annual discounts.' },
+        ],
+      }),
+    });
+    const ingestJson = await ingestRes.json();
+    assert.equal(ingestJson.ok, true);
+    assert.equal(ingestJson.syncedTurns, 2);
+
+    // Fetch handoff packet for Claude web and confirm secret was redacted & ChatGPT turn is included
+    const handoffJson = await (
+      await fetch(`${url}/api/bridge/handoff?missionId=${bStatus.activeMission.id}&to=claude-web`)
+    ).json();
+    assert.ok(handoffJson.markdown.includes('Pricing Model Brainstorm'));
+    assert.ok(!handoffJson.markdown.includes('sk-proj-abcdefghijklmnopqrstuvwxyz123456'));
+    assert.ok(handoffJson.markdown.includes('[REDACTED_OPENAI_KEY]'));
+  } finally {
+    await relay.stop();
+    cleanup();
+  }
+});
+
+test('v0.3.0: Onboarding status, Playbooks CRUD, Uploads, Thread Forking, and /consensus Debate work end-to-end', async () => {
+  const { store, cleanup } = makeTempDb();
+  const relay = createRelayServer({ store, port: 0, host: '127.0.0.1', enableWatcher: false });
+  const { url } = await relay.start();
+
+  try {
+    // 1. Onboarding status
+    const ob = await (await fetch(`${url}/api/onboarding/status`)).json();
+    assert.equal(ob.agents.length, 3);
+    assert.ok(ob.mcpApps.length >= 5);
+
+    // 2. Custom playbook create + list + delete
+    const pbCreate = await fetch(`${url}/api/playbooks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ command: '/audit-all', label: 'Audit All', mode: 'consensus', agents: ['claude', 'codex', 'gemini'] }),
+    });
+    assert.equal(pbCreate.status, 201);
+    const pbJson = await pbCreate.json();
+    assert.ok(pbJson.playbooks.some((p) => p.command === '/audit-all'));
+    assert.equal((await fetch(`${url}/api/playbooks/audit-all`, { method: 'DELETE' })).status, 200);
+
+    // 3. Upload attachment (1x1 transparent PNG)
+    const tinyPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    const upRes = await fetch(`${url}/api/uploads`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'ui-bug.png', mimeType: 'image/png', dataBase64: tinyPng }),
+    });
+    assert.equal(upRes.status, 201);
+    const { attachment } = await upRes.json();
+    assert.equal(attachment.isImage, true);
+    assert.equal((await fetch(`${url}${attachment.url}`)).status, 200);
+
+    // 4. Force sim mode for deterministic /consensus debate + synthesis + telemetry + fork
+    await fetch(`${url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agents: { claude: { mode: 'sim' }, codex: { mode: 'sim' }, gemini: { mode: 'sim' } } }),
+    });
+
+    const { mission } = await (
+      await fetch(`${url}/api/missions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Consensus & Fork Test' }),
+      })
+    ).json();
+
+    const chatRes = await fetch(`${url}/api/missions/${mission.id}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: '/consensus Should we use SQLite or Postgres locally?', attachments: [attachment] }),
+    });
+    assert.equal(chatRes.status, 200);
+    await chatRes.text();
+
+    const detail = await (await fetch(`${url}/api/missions/${mission.id}`)).json();
+    const assistants = detail.turns.filter((t) => t.role === 'assistant');
+    assert.equal(assistants.length, 4, 'Expected 3 independent drafts + 1 consensus synthesis');
+    assert.equal(assistants[3].metadata.consensusSynthesis, true);
+    assert.ok(assistants[3].metadata.durationMs >= 0);
+
+    // 5. Fork thread at the 2nd turn
+    const forkRes = await fetch(`${url}/api/missions/${mission.id}/fork`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ upToTurnId: detail.turns[1].id }),
+    });
+    assert.equal(forkRes.status, 201);
+    const { mission: forked } = await forkRes.json();
+    const forkedDetail = await (await fetch(`${url}/api/missions/${forked.id}`)).json();
+    assert.equal(forkedDetail.turns.length, 2);
+
+    // Restore auto mode
+    await fetch(`${url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agents: { claude: { mode: 'auto' }, codex: { mode: 'auto' }, gemini: { mode: 'auto' } } }),
+    });
+  } finally {
+    await relay.stop();
+    cleanup();
+  }
+});
+
+test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdown Export, Updater, and Dynamic Port Fallback', async () => {
+  // 1. AES-256-GCM encryption at rest
+  const sampleKey = 'sk-ant-api03-testsecretvalue9876543210abcdef';
+  const enc = encryptSecret(sampleKey);
+  assert.ok(enc.startsWith('enc:v1:'), 'Expected encrypted secret prefix');
+  assert.notEqual(enc, sampleKey);
+  assert.equal(decryptSecret(enc), sampleKey);
+  assert.equal(decryptSecret('legacy-plaintext-key'), 'legacy-plaintext-key');
+
+  // Verify saveConfig never writes plaintext API key to config.json
+  const prevCfg = loadConfig();
+  try {
+    saveConfig({
+      ...prevCfg,
+      agents: {
+        ...prevCfg.agents,
+        claude: { ...prevCfg.agents.claude, apiKey: sampleKey },
+      },
+    });
+    const rawOnDisk = fs.readFileSync(CONFIG_PATH, 'utf8');
+    assert.ok(!rawOnDisk.includes(sampleKey), 'Plaintext API key must never appear on disk');
+    assert.ok(rawOnDisk.includes('enc:v1:'), 'Encrypted key token should appear on disk');
+    assert.equal(loadConfig().agents.claude.apiKey, sampleKey);
+  } finally {
+    saveConfig(prevCfg);
+  }
+
+  // 2. Semver comparison for auto-updater
+  assert.equal(compareSemver('0.4.1', '0.4.0'), 1);
+  assert.equal(compareSemver('v1.0.0', '0.9.9'), 1);
+  assert.equal(compareSemver('0.4.0', '0.4.0'), 0);
+  assert.equal(compareSemver('0.3.9', '0.4.0'), -1);
+
+  // 3. Server security, diagnostics, export, update check & dynamic port fallback
+  const blocker = net.createServer();
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  const blockedPort = blocker.address().port;
+
+  const { store, cleanup } = makeTempDb();
+  const relay = createRelayServer({ store, port: blockedPort, host: '127.0.0.1', enableWatcher: false });
+
+  try {
+    const started = await relay.start();
+    assert.notEqual(started.port, blockedPort, 'Should automatically fall back when initial port is occupied');
+    assert.ok(started.port > blockedPort && started.port <= blockedPort + 10);
+
+    const portMetaPath = path.join(DATA_DIR, 'server-port.json');
+    assert.ok(fs.existsSync(portMetaPath), 'Expected server-port.json to be written');
+    const portMeta = JSON.parse(fs.readFileSync(portMetaPath, 'utf8'));
+    assert.equal(portMeta.port, started.port);
+
+    // Localhost Origin / CSRF guard
+    const evilStatus = await fetch(`${started.url}/api/status`, {
+      headers: { origin: 'https://evil.example' },
+    });
+    assert.equal(evilStatus.status, 403);
+
+    const localStatus = await fetch(`${started.url}/api/status`, {
+      headers: { origin: `http://127.0.0.1:${started.port}` },
+    });
+    assert.equal(localStatus.status, 200);
+    const localStatusJson = await localStatus.json();
+    assert.equal(localStatusJson.version, '0.4.0');
+
+    // Web Bridge endpoint still allows ChatGPT/Claude/Gemini web origins
+    const bridgeOk = await fetch(`${started.url}/api/bridge/status`, {
+      headers: { origin: 'https://chatgpt.com' },
+    });
+    assert.equal(bridgeOk.status, 200);
+
+    // Scrubbed diagnostics
+    const diagRes = await fetch(`${started.url}/api/diagnostics`);
+    assert.equal(diagRes.status, 200);
+    const diag = await diagRes.json();
+    assert.equal(diag.version, '0.4.0');
+    assert.equal(diag.agents.length, 3);
+    assert.ok(Array.isArray(diag.mcpApps));
+
+    // Unconfigured update check returns gracefully
+    const updRes = await fetch(`${started.url}/api/update/check?repo=`);
+    assert.equal(updRes.status, 200);
+    const upd = await updRes.json();
+    assert.equal(upd.updateAvailable, false);
+
+    // Thread Markdown export (with secret redaction)
+    const m = store.createMission({ title: 'Tier 1 Export Check', objective: 'Verify clean export' });
+    store.addTurn({
+      missionId: m.id,
+      role: 'user',
+      agent: 'user',
+      content: 'Use key sk-proj-abcdefghijklmnopqrstuvwxyz123456 for staging.',
+    });
+    store.addTurn({
+      missionId: m.id,
+      role: 'assistant',
+      agent: 'claude',
+      model: 'claude-opus-5-5',
+      content: 'Ready to export safely.',
+    });
+    const expRes = await fetch(`${started.url}/api/missions/${m.id}/export`);
+    assert.equal(expRes.status, 200);
+    assert.ok(expRes.headers.get('content-type').includes('text/markdown'));
+    const md = await expRes.text();
+    assert.ok(md.includes('# Tier 1 Export Check'));
+    assert.ok(md.includes('Ready to export safely.'));
+    assert.ok(!md.includes('sk-proj-abcdefghijklmnopqrstuvwxyz123456'));
+    assert.ok(md.includes('[REDACTED_OPENAI_KEY]'));
+  } finally {
+    await relay.stop();
+    await new Promise((resolve) => blocker.close(resolve));
+    cleanup();
+  }
+});
+

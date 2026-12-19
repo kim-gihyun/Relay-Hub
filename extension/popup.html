@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Relay Hub Bridge</title>
+  <style>
+    body {
+      margin: 0;
+      width: 310px;
+      background: #010206;
+      color: #f1f5fc;
+      font-family: Georgia, 'Times New Roman', serif;
+      padding: 14px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 18px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .pill {
+      font-size: 10px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      padding: 2px 8px;
+      border-radius: 99px;
+      border: 1px solid rgba(161,188,229,0.28);
+      color: #9baac2;
+    }
+    .pill.ok { color: #65c9f5; border-color: rgba(101,201,245,0.45); }
+    label {
+      display: block;
+      font-size: 11px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: #9baac2;
+      margin: 10px 0 4px;
+    }
+    select {
+      width: 100%;
+      background: #060b16;
+      color: #f1f5fc;
+      border: 1px solid rgba(161,188,229,0.25);
+      border-radius: 4px;
+      padding: 7px 8px;
+      font-family: inherit;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    button {
+      background: #0c1423;
+      color: #f1f5fc;
+      border: 1px solid rgba(161,188,229,0.28);
+      border-radius: 2px;
+      padding: 8px 10px;
+      font-size: 11px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      cursor: pointer;
+    }
+    button:hover { border-color: #65c9f5; background: rgba(2,151,222,0.18); }
+    #msg { margin-top: 10px; font-size: 12px; color: #65c9f5; min-height: 16px; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>Relay Hub</span>
+    <span id="conn" class="pill">Checking...</span>
+  </h1>
+  <label for="mission-select">Target Mission</label>
+  <select id="mission-select"></select>
+  <div class="row">
+    <button id="btn-sync">Sync Tab</button>
+    <button id="btn-inject">Inject Handoff</button>
+  </div>
+  <div id="msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

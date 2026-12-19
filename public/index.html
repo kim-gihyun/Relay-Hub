@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#fafaf8" />
+  <title>Relay</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=3" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=3" />
+  <link rel="shortcut icon" href="/favicon.ico?v=3" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Smooth high-res opening reveal curtain -->
+  <div id="splash-veil" class="splash-veil" aria-hidden="true">
+    <div class="splash-core">
+      <img class="splash-icon" src="/icon.svg?v=3" alt="" width="56" height="56" />
+      <div class="splash-wordmark">Relay</div>
+      <div class="splash-bar"><span></span></div>
+    </div>
+  </div>
+
+  <canvas id="starfield-canvas" class="water-surface" aria-hidden="true"></canvas>
+
+  <div class="app-shell">
+    <!-- Left Rail -->
+    <aside class="sidebar" aria-label="Threads and agents">
+      <div class="sidebar-top">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M8.2 7.2h7.6M7.3 9.3l3.5 6.1M16.7 9.3l-3.5 6.1" stroke="currentColor" stroke-width="1.35" stroke-opacity="0.34" stroke-linecap="round"></path>
+            <circle cx="6" cy="7.2" r="2.5" fill="var(--claude)"></circle>
+            <circle cx="18" cy="7.2" r="2.5" fill="var(--codex)"></circle>
+            <circle cx="12" cy="17.4" r="2.5" fill="var(--gemini)"></circle>
+          </svg>
+          <span class="brand-name">Relay</span>
+        </div>
+        <button id="btn-new-mission" class="icon-btn" title="New thread" aria-label="New thread">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M10 4.5v11M4.5 10h11" stroke-linecap="round"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div class="search-wrap">
+        <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="9" cy="9" r="5.2"></circle>
+          <path d="M13 13 16.2 16.2" stroke-linecap="round"></path>
+        </svg>
+        <input id="global-search" type="search" placeholder="Search" autocomplete="off" />
+      </div>
+
+      <div id="search-results" class="search-results hidden"></div>
+
+      <div class="rail-section">
+        <div id="mission-list" class="mission-list"></div>
+      </div>
+
+      <div class="rail-footer">
+        <div id="agent-status-list" class="agent-status-list"></div>
+        <button id="update-banner" class="update-banner hidden" type="button" title="Install update">
+          <span class="dot dot-codex"></span>
+          <span id="update-banner-text">Update available</span>
+        </button>
+        <div class="rail-footer-actions">
+          <button id="btn-open-connect" class="btn-subtle">Connect</button>
+          <button id="btn-open-settings" class="btn-subtle">Settings</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Canvas -->
+    <main class="main-stage">
+      <header class="mission-header">
+        <div class="mission-title-group">
+          <input id="mission-title-input" class="mission-title-input" type="text" aria-label="Thread title" value="" />
+          <div class="mission-meta-row">
+            <span id="header-workspace-pill" class="meta-chip mono" title=""></span>
+            <span id="header-branch-pill" class="meta-chip mono hidden"></span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="btn-export-md" class="btn-subtle" title="Export thread as Markdown">Export</button>
+          <button id="btn-inspect-handoff" class="btn-subtle" title="View Handoff Packet">Handoff</button>
+          <button id="btn-toggle-particles" class="icon-btn" title="Particles" aria-label="Toggle particles">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45">
+              <circle cx="10" cy="10" r="6" stroke-dasharray="2.2 2.4"></circle>
+              <circle cx="10" cy="10" r="1.6" fill="currentColor" stroke="none"></circle>
+            </svg>
+          </button>
+          <button id="btn-toggle-theme" class="icon-btn" title="Appearance" aria-label="Switch theme">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45">
+              <circle cx="10" cy="10" r="3.4"></circle>
+              <path d="M10 3.2v1.4M10 15.4v1.4M3.2 10h1.4M15.4 10h1.4M5.2 5.2l1 1M13.8 13.8l1 1M14.8 5.2l-1 1M6.2 13.8l-1 1" stroke-linecap="round"></path>
+            </svg>
+          </button>
+          <button id="btn-toggle-inspector" class="icon-btn" title="Inspector" aria-label="Toggle inspector">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45">
+              <rect x="3.2" y="4.2" width="13.6" height="11.6" rx="2"></rect>
+              <path d="M12.5 4.2v11.6"></path>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <section id="chat-stream" class="chat-stream" aria-live="polite"></section>
+
+      <footer class="composer-shell">
+        <div id="attached-files-bar" class="attached-files-bar hidden"></div>
+
+        <form id="chat-form" class="composer-box">
+          <div id="slash-popover" class="popover slash-popover hidden" role="listbox" aria-label="Playbooks"></div>
+          <div class="composer-input-row">
+            <input id="file-upload-input" type="file" multiple class="hidden" accept="image/*,.txt,.md,.json,.js,.ts,.tsx,.py,.css,.html,.pdf" />
+            <button type="button" id="btn-upload-file" class="icon-btn upload-btn" title="Attach image or file (or drop / paste)" aria-label="Attach file">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M13.5 6.5 7.7 12.3a1.8 1.8 0 0 0 2.5 2.5l6-6a3.4 3.4 0 0 0-4.8-4.8l-6.2 6.2a5 5 0 0 0 7.1 7.1l5.2-5.2" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+            </button>
+            <textarea
+              id="prompt-input"
+              rows="2"
+              placeholder="Ask anything... (/ for playbooks, drop or paste images)"
+            ></textarea>
+          </div>
+          <div class="composer-bar">
+            <div class="agent-picker" role="group" aria-label="Target agent">
+              <button type="button" class="agent-pill active" data-agent="claude">
+                <span class="dot dot-claude"></span>
+                <span>Claude</span>
+              </button>
+              <button type="button" class="agent-pill" data-agent="codex">
+                <span class="dot dot-codex"></span>
+                <span>Codex</span>
+              </button>
+              <button type="button" class="agent-pill" data-agent="gemini">
+                <span class="dot dot-gemini"></span>
+                <span>Gemini</span>
+              </button>
+              <button type="button" class="agent-pill" data-agent="auto">
+                <span>Auto</span>
+              </button>
+              <span class="picker-divider" aria-hidden="true"></span>
+              <button type="button" id="btn-compare-mode" class="agent-pill">Compare</button>
+              <button type="button" id="btn-consensus-mode" class="agent-pill">Consensus</button>
+              <button type="button" id="btn-chain-preset" class="agent-pill">Chain</button>
+            </div>
+            <div class="composer-actions">
+              <div class="popover-anchor" id="model-popover-wrap">
+                <button type="button" id="btn-model-menu" class="picker-trigger" aria-haspopup="listbox" aria-expanded="false">
+                  <span id="model-trigger-label">Claude Opus 5.5</span>
+                  <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                    <path d="M4.5 6.5 8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </button>
+                <div id="model-popover" class="popover model-popover hidden" role="listbox" aria-label="Choose model">
+                  <div class="popover-search-wrap">
+                    <input id="model-filter-input" type="search" placeholder="Filter models..." autocomplete="off" />
+                  </div>
+                  <div id="model-popover-list" class="popover-list"></div>
+                  <div class="popover-custom-row">
+                    <input id="custom-model-input" type="text" placeholder="Custom model ID..." autocomplete="off" />
+                    <button type="button" id="btn-apply-custom-model" class="btn-subtle">Use</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="popover-anchor" id="thinking-popover-wrap">
+                <button type="button" id="btn-thinking-menu" class="picker-trigger thinking-trigger" aria-haspopup="listbox" aria-expanded="false" title="Thinking depth">
+                  <span id="thinking-trigger-bars" class="depth-bars" aria-hidden="true"></span>
+                  <span id="thinking-trigger-label">High</span>
+                  <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                    <path d="M4.5 6.5 8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </button>
+                <div id="thinking-popover" class="popover thinking-popover hidden" role="listbox" aria-label="Thinking depth">
+                  <div id="thinking-popover-list" class="popover-list"></div>
+                </div>
+              </div>
+
+              <div class="popover-anchor" id="mode-popover-wrap">
+                <button type="button" id="btn-mode-menu" class="picker-trigger mode-trigger" aria-haspopup="menu" aria-expanded="false" title="Permissions & capabilities">
+                  <svg class="shield-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <path d="M8 2.2 13 4.2v3.6c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.2L8 2.2Z" stroke-linejoin="round"></path>
+                  </svg>
+                  <span id="mode-trigger-label">Default</span>
+                  <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                    <path d="M4.5 6.5 8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </button>
+                <div id="mode-popover" class="popover mode-popover hidden" role="menu" aria-label="Agent permissions and modes">
+                  <div class="popover-section-head">Permissions</div>
+                  <div id="mode-perm-list" class="popover-list compact"></div>
+                  <div class="popover-divider"></div>
+                  <div class="popover-section-head">Capabilities</div>
+                  <div id="mode-toggles-list" class="popover-list compact"></div>
+                </div>
+              </div>
+
+              <button id="btn-stop" type="button" class="btn-danger hidden">Stop</button>
+              <button id="btn-send" type="submit" class="btn-send" aria-label="Send">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <path d="M10 15V5.5M5.8 9.7 10 5.5l4.2 4.2" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </form>
+        <span id="routing-hint" class="sr-only"></span>
+      </footer>
+    </main>
+
+    <!-- Right Inspector -->
+    <aside id="inspector" class="inspector" aria-label="Context">
+      <div class="inspector-tabs" role="tablist">
+        <button class="tab-btn active" role="tab" data-tab="memory" aria-selected="true">Memory</button>
+        <button class="tab-btn" role="tab" data-tab="files" aria-selected="false">Files</button>
+        <button class="tab-btn" role="tab" data-tab="sync" aria-selected="false">Sync</button>
+      </div>
+
+      <!-- Memory -->
+      <div id="tab-memory" class="inspector-panel active">
+        <form id="memory-form" class="memory-add-form">
+          <textarea id="memory-content-input" rows="2" placeholder="Add memory..."></textarea>
+          <div class="memory-form-row">
+            <select id="memory-category-select" aria-label="Category">
+              <option value="decision">Decision</option>
+              <option value="task">Task</option>
+              <option value="fact">Fact</option>
+              <option value="preference">Preference</option>
+              <option value="constraint">Constraint</option>
+            </select>
+            <select id="memory-scope-select" aria-label="Scope">
+              <option value="mission">Thread</option>
+              <option value="global">Global</option>
+            </select>
+            <button type="submit" class="btn-subtle">Add</button>
+          </div>
+        </form>
+        <div id="memory-list" class="inspector-list"></div>
+      </div>
+
+      <!-- Files -->
+      <div id="tab-files" class="inspector-panel">
+        <form id="workspace-path-form" class="workspace-path-row">
+          <input id="workspace-path-input" type="text" placeholder="Folder path" aria-label="Workspace path" />
+          <button type="submit" class="btn-subtle">Link</button>
+        </form>
+        <div id="workspace-summary" class="workspace-summary"></div>
+        <div class="section-label">Modified</div>
+        <div id="git-modified-list" class="file-list"></div>
+        <div class="section-label">Files</div>
+        <div id="workspace-file-list" class="file-list"></div>
+      </div>
+
+      <!-- Sync -->
+      <div id="tab-sync" class="inspector-panel">
+        <div class="sync-block">
+          <div class="sync-block-head">
+            <span class="section-label inline">Sessions</span>
+            <button id="btn-harvest" class="btn-subtle">Scan</button>
+          </div>
+          <div id="watcher-status-text" class="meta-line"></div>
+          <div id="external-session-list" class="inspector-list compact"></div>
+        </div>
+
+        <div class="sync-block">
+          <span class="section-label inline">Browser Extension</span>
+          <div class="code-snippet-box">
+            <pre id="snippet-extension-path" class="mono"></pre>
+            <button class="copy-btn" data-copy-target="snippet-extension-path">Copy</button>
+          </div>
+        </div>
+
+        <div class="sync-block">
+          <div class="sync-block-head">
+            <span class="section-label inline">MCP</span>
+            <button type="button" id="btn-sync-mcp-inline" class="btn-subtle">Sync All Apps</button>
+          </div>
+
+          <label class="snippet-label">Claude Code</label>
+          <div class="code-snippet-box">
+            <pre id="snippet-claude-cli" class="mono"></pre>
+            <button class="copy-btn" data-copy-target="snippet-claude-cli">Copy</button>
+          </div>
+
+          <label class="snippet-label">Antigravity · Claude · Gemini</label>
+          <div class="code-snippet-box">
+            <pre id="snippet-mcp-json" class="mono"></pre>
+            <button class="copy-btn" data-copy-target="snippet-mcp-json">Copy</button>
+          </div>
+
+          <label class="snippet-label">Codex</label>
+          <div class="code-snippet-box">
+            <pre id="snippet-codex-toml" class="mono"></pre>
+            <button class="copy-btn" data-copy-target="snippet-codex-toml">Copy</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Settings Modal -->
+  <dialog id="settings-dialog" class="dialog">
+    <form id="settings-form" method="dialog" class="dialog-inner">
+      <div class="dialog-header">
+        <h2>Settings</h2>
+        <button type="button" id="btn-close-settings" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke-linecap="round"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div id="settings-agents-grid" class="settings-agents-grid"></div>
+
+      <div class="settings-toggles">
+        <label class="checkbox-row">
+          <input id="setting-redact-secrets" type="checkbox" checked />
+          <span>Redact secrets on handoff</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="setting-export-md" type="checkbox" checked />
+          <span>Sync <code class="mono">.relay/HANDOFF.md</code></span>
+        </label>
+        <label class="checkbox-row">
+          <input id="setting-worktrees" type="checkbox" checked />
+          <span>Isolate Compare in Git worktrees</span>
+        </label>
+      </div>
+
+      <div class="playbooks-section">
+        <div class="section-label inline">Custom Playbooks</div>
+        <div id="playbooks-list" class="playbooks-list"></div>
+        <div class="playbook-add-row">
+          <input id="pb-cmd" type="text" placeholder="/workflow" />
+          <input id="pb-label" type="text" placeholder="Label" />
+          <select id="pb-mode">
+            <option value="chain">Chain</option>
+            <option value="consensus">Consensus</option>
+            <option value="compare">Compare</option>
+          </select>
+          <button type="button" id="btn-add-playbook" class="btn-subtle">Add</button>
+        </div>
+      </div>
+
+      <div class="settings-diag-section">
+        <div class="section-label inline">Updates &amp; Diagnostics</div>
+        <div class="settings-update-row">
+          <input id="setting-update-repo" type="text" placeholder="GitHub repo (owner/repo)" autocomplete="off" />
+          <button type="button" id="btn-check-updates" class="btn-subtle">Check</button>
+        </div>
+        <div class="settings-diag-row">
+          <button type="button" id="btn-copy-diagnostics" class="btn-subtle">Copy Bug Report</button>
+          <button type="button" id="btn-backup-db" class="btn-subtle">Backup DB</button>
+          <span id="settings-version-label" class="meta-line mono"></span>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="button" id="btn-cancel-settings" class="btn-subtle">Cancel</button>
+        <button type="submit" class="btn-primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Handoff Packet Modal -->
+  <dialog id="handoff-dialog" class="dialog wide">
+    <div class="dialog-inner">
+      <div class="dialog-header">
+        <h2>Handoff Packet</h2>
+        <button type="button" id="btn-close-handoff" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke-linecap="round"></path>
+          </svg>
+        </button>
+      </div>
+      <div id="handoff-preview-meta" class="handoff-meta-bar"></div>
+      <pre id="handoff-preview-json" class="code-viewer mono"></pre>
+      <div class="dialog-footer">
+        <button type="button" id="btn-copy-handoff" class="btn-subtle">Copy</button>
+        <button type="button" id="btn-done-handoff" class="btn-primary">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Connect Agents (Zero-Terminal Onboarding & 1-Click MCP Sync) -->
+  <dialog id="connect-dialog" class="dialog wide">
+    <div class="dialog-inner">
+      <div class="dialog-header">
+        <h2>Connect Agents</h2>
+        <button type="button" id="btn-close-connect" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke-linecap="round"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div id="connect-agents-list" class="connect-agents-list"></div>
+
+      <div class="connect-mcp-box">
+        <div class="sync-block-head">
+          <span class="section-label inline">Installed Apps (Shared MCP Memory)</span>
+          <button type="button" id="btn-connect-sync-mcp" class="btn-primary">Sync All Apps</button>
+        </div>
+        <div id="connect-mcp-grid" class="connect-mcp-grid"></div>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="button" id="btn-connect-refresh" class="btn-subtle">Refresh</button>
+        <button type="button" id="btn-done-connect" class="btn-primary">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Visual Diff Viewer Modal -->
+  <dialog id="diff-dialog" class="dialog wide">
+    <div class="dialog-inner">
+      <div class="dialog-header">
+        <h2 id="diff-dialog-title">Diff</h2>
+        <button type="button" id="btn-close-diff" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke-linecap="round"></path>
+          </svg>
+        </button>
+      </div>
+      <div id="diff-viewer-body" class="diff-viewer mono"></div>
+      <div class="dialog-footer">
+        <button type="button" id="btn-diff-audit-codex" class="btn-subtle">Audit with Codex</button>
+        <button type="button" id="btn-diff-audit-claude" class="btn-subtle">Audit with Claude</button>
+        <button type="button" id="btn-diff-revert" class="btn-danger hidden">Revert File</button>
+        <button type="button" id="btn-diff-apply" class="btn-primary hidden">Apply Patch</button>
+        <button type="button" id="btn-done-diff" class="btn-subtle">Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

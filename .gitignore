@@ -1,0 +1,9 @@
+data/
+dist/
+.relay/
+.relay-key
+node_modules/
+.env
+.env.*
+*.log
+.DS_Store

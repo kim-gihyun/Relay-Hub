@@ -1,0 +1,17 @@
+{
+  "name": "relay-hub",
+  "version": "0.4.0",
+  "type": "module",
+  "description": "Local-first cross-agent memory hub, MCP server, and unified multi-agent command center for Claude, ChatGPT/Codex, and Gemini/Antigravity.",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "mcp": "node src/mcp-server.mjs",
+    "harvest": "node src/harvester.mjs",
+    "build:exe": "node scripts/build-exe.mjs",
+    "register:mcp": "node scripts/register-mcp.mjs",
+    "test": "node --test test/relay.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

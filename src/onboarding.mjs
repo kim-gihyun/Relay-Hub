@@ -1,0 +1,295 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  AGENT_IDS,
+  DATA_DIR,
+  ROOT_DIR,
+  clearCliCache,
+  detectCli,
+  getAgentRuntimeStatus,
+  loadConfig,
+} from './config.mjs';
+
+const CLI_PACKAGES = {
+  claude: '@anthropic-ai/claude-code',
+  codex: '@openai/codex',
+  gemini: '@google/gemini-cli',
+};
+
+function checkCliAuthHints(agentId) {
+  const home = os.homedir();
+  if (agentId === 'claude') {
+    const p1 = path.join(home, '.claude', '.credentials.json');
+    const p2 = path.join(home, '.claude.json');
+    if (fs.existsSync(p1)) return { signedIn: true, source: 'Claude CLI credentials' };
+    if (fs.existsSync(p2)) {
+      try {
+        const j = JSON.parse(fs.readFileSync(p2, 'utf8'));
+        if (j.oauthAccount || j.userID) return { signedIn: true, source: 'Claude CLI session' };
+      } catch {
+        // ignore
+      }
+    }
+    return { signedIn: false, source: null };
+  }
+  if (agentId === 'codex') {
+    const p = path.join(home, '.codex', 'auth.json');
+    if (fs.existsSync(p)) return { signedIn: true, source: 'Codex auth.json' };
+    return { signedIn: false, source: null };
+  }
+  if (agentId === 'gemini') {
+    const p1 = path.join(home, '.gemini', 'oauth_creds.json');
+    const p2 = path.join(home, '.gemini', 'google_accounts.json');
+    if (fs.existsSync(p1) || fs.existsSync(p2)) {
+      return { signedIn: true, source: 'Gemini CLI OAuth' };
+    }
+    return { signedIn: false, source: null };
+  }
+  return { signedIn: false, source: null };
+}
+
+function inspectMcpAppsStatus() {
+  const home = os.homedir();
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+
+  const targets = [
+    {
+      id: 'claude-code',
+      label: 'Claude Code',
+      type: 'json',
+      path: path.join(home, '.claude.json'),
+      dirCheck: path.join(home, '.claude'),
+    },
+    {
+      id: 'claude-desktop',
+      label: 'Claude Desktop',
+      type: 'json',
+      path: path.join(appData, 'Claude', 'claude_desktop_config.json'),
+      dirCheck: path.join(appData, 'Claude'),
+    },
+    {
+      id: 'codex',
+      label: 'Codex',
+      type: 'toml',
+      path: path.join(home, '.codex', 'config.toml'),
+      dirCheck: path.join(home, '.codex'),
+    },
+    {
+      id: 'antigravity',
+      label: 'Antigravity',
+      type: 'json',
+      path: path.join(home, '.gemini', 'config', 'mcp_config.json'),
+      dirCheck: path.join(home, '.gemini', 'antigravity'),
+    },
+    {
+      id: 'gemini-cli',
+      label: 'Gemini CLI',
+      type: 'json',
+      path: path.join(home, '.gemini', 'settings.json'),
+      dirCheck: path.join(home, '.gemini'),
+    },
+    {
+      id: 'cursor',
+      label: 'Cursor',
+      type: 'json',
+      path: path.join(home, '.cursor', 'mcp.json'),
+      dirCheck: path.join(home, '.cursor'),
+    },
+  ];
+
+  return targets.map((t) => {
+    const detected = fs.existsSync(t.path) || fs.existsSync(t.dirCheck);
+    let registered = false;
+    if (fs.existsSync(t.path)) {
+      try {
+        const raw = fs.readFileSync(t.path, 'utf8');
+        if (t.type === 'toml') {
+          registered = /\[mcp_servers\.relay-hub\]/.test(raw);
+        } else {
+          const parsed = JSON.parse(raw);
+          registered = Boolean(parsed?.mcpServers?.['relay-hub']);
+        }
+      } catch {
+        registered = false;
+      }
+    }
+    return {
+      id: t.id,
+      label: t.label,
+      detected,
+      registered,
+      path: t.path,
+    };
+  });
+}
+
+export function getOnboardingStatus() {
+  clearCliCache();
+  const cfg = loadConfig();
+  const runtime = getAgentRuntimeStatus(cfg);
+  const agents = AGENT_IDS.map((id) => {
+    const rt = runtime[id];
+    const auth = checkCliAuthHints(id);
+    const ready = rt.hasApiKey || (rt.cliAvailable && auth.signedIn);
+    return {
+      id,
+      label: rt.label,
+      cliAvailable: rt.cliAvailable,
+      cliPath: rt.cliPath,
+      cliPackage: CLI_PACKAGES[id],
+      cliSignedIn: auth.signedIn,
+      authSource: auth.source,
+      hasApiKey: rt.hasApiKey,
+      resolvedMode: rt.resolvedMode,
+      ready,
+    };
+  });
+  const mcpApps = inspectMcpAppsStatus();
+  const anyReady = agents.some((a) => a.ready);
+  return {
+    anyReady,
+    agents,
+    mcpApps,
+  };
+}
+
+export function installAgentCli(agentId) {
+  const pkg = CLI_PACKAGES[agentId];
+  if (!pkg) throw new Error(`Unknown CLI agent: ${agentId}`);
+  return new Promise((resolve, reject) => {
+    const isWin = os.platform() === 'win32';
+    const child = isWin
+      ? spawn('cmd.exe', ['/d', '/s', '/c', 'npm', 'install', '-g', pkg], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        })
+      : spawn('npm', ['install', '-g', pkg], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (c) => (out += c.toString('utf8')));
+    child.stderr.on('data', (c) => (err += c.toString('utf8')));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      clearCliCache();
+      if (code !== 0) {
+        return reject(new Error(`npm install failed (exit ${code}): ${(err || out).slice(-320)}`));
+      }
+      const cli = detectCli(agentId);
+      resolve({ ok: true, agentId, package: pkg, cliAvailable: cli.available, cliPath: cli.path });
+    });
+  });
+}
+
+export function launchCliSignIn(agentId) {
+  const commands = {
+    claude: 'claude auth login',
+    codex: 'codex login',
+    gemini: 'gemini',
+  };
+  const cmd = commands[agentId];
+  if (!cmd) throw new Error(`Unknown agent: ${agentId}`);
+  const isWin = os.platform() === 'win32';
+  if (isWin) {
+    spawn(
+      'cmd.exe',
+      ['/c', 'start', `"Relay Sign In — ${agentId}"`, 'powershell.exe', '-NoExit', '-Command', cmd],
+      { detached: true, stdio: 'ignore' }
+    ).unref();
+  } else {
+    spawn('sh', ['-c', cmd], { detached: true, stdio: 'ignore' }).unref();
+  }
+  return { launched: true, command: cmd };
+}
+
+export async function testAgentConnection(agentId) {
+  const started = Date.now();
+  const cfg = loadConfig();
+  const agent = cfg.agents[agentId];
+  if (!agent) throw new Error(`Unknown agent: ${agentId}`);
+
+  // If API key configured, verify directly with a lightweight models ping
+  if (agent.apiKey) {
+    try {
+      let res;
+      if (agentId === 'claude') {
+        res = await fetch('https://api.anthropic.com/v1/models?limit=1', {
+          headers: { 'x-api-key': agent.apiKey, 'anthropic-version': '2023-06-01' },
+          signal: AbortSignal.timeout(5000),
+        });
+      } else if (agentId === 'codex') {
+        res = await fetch('https://api.openai.com/v1/models', {
+          headers: { authorization: `Bearer ${agent.apiKey}` },
+          signal: AbortSignal.timeout(5000),
+        });
+      } else {
+        res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models?pageSize=1&key=${encodeURIComponent(agent.apiKey)}`,
+          { signal: AbortSignal.timeout(5000) }
+        );
+      }
+      const ms = Date.now() - started;
+      if (!res.ok) {
+        return { ok: false, mode: 'api', latencyMs: ms, message: `API rejected key (HTTP ${res.status})` };
+      }
+      return { ok: true, mode: 'api', latencyMs: ms, message: `API connected (${ms}ms)` };
+    } catch (err) {
+      return { ok: false, mode: 'api', latencyMs: Date.now() - started, message: err.message };
+    }
+  }
+
+  // Otherwise test installed CLI
+  clearCliCache();
+  const cli = detectCli(agent.cliCommand);
+  if (!cli.available) {
+    return { ok: false, mode: 'none', latencyMs: Date.now() - started, message: 'CLI not installed and no API key set' };
+  }
+  try {
+    const isWin = os.platform() === 'win32';
+    const ver = execFileSync(
+      isWin ? 'cmd.exe' : agent.cliCommand,
+      isWin ? ['/d', '/s', '/c', agent.cliCommand, '--version'] : ['--version'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 6000 }
+    ).trim();
+    const auth = checkCliAuthHints(agentId);
+    const ms = Date.now() - started;
+    if (!auth.signedIn) {
+      return {
+        ok: true,
+        needsLogin: true,
+        mode: 'cli',
+        latencyMs: ms,
+        message: `CLI ${ver.split(/\r?\n/)[0]} installed — click Sign In to authenticate`,
+      };
+    }
+    return {
+      ok: true,
+      mode: 'cli',
+      latencyMs: ms,
+      message: `CLI ready (${ver.split(/\r?\n/)[0]})`,
+    };
+  } catch (err) {
+    return { ok: false, mode: 'cli', latencyMs: Date.now() - started, message: err.message };
+  }
+}
+
+export function syncAllMcpApps() {
+  const scriptPath = path.join(ROOT_DIR, 'scripts', 'register-mcp.mjs');
+  if (!fs.existsSync(scriptPath)) {
+    throw new Error('register-mcp.mjs not found in app directory');
+  }
+  const out = execFileSync(process.execPath, [scriptPath], {
+    encoding: 'utf8',
+    env: { ...process.env, RELAY_DATA_DIR: DATA_DIR },
+    timeout: 15000,
+  });
+  let parsed = {};
+  try {
+    parsed = JSON.parse(out);
+  } catch {
+    parsed = { raw: out };
+  }
+  return { ok: true, ...parsed, mcpApps: inspectMcpAppsStatus() };
+}

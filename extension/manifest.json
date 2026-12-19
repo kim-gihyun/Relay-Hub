@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Relay Hub — ChatGPT, Claude & Gemini Bridge",
+  "version": "0.2.0",
+  "description": "Sync chats and inject cross-agent Handoff Packets between Relay Hub and ChatGPT, Claude, and Gemini web chats.",
+  "permissions": ["storage", "activeTab", "clipboardWrite"],
+  "host_permissions": [
+    "http://127.0.0.1:4318/*",
+    "http://localhost:4318/*",
+    "https://chatgpt.com/*",
+    "https://claude.ai/*",
+    "https://gemini.google.com/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Relay Hub Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://claude.ai/*",
+        "https://gemini.google.com/*"
+      ],
+      "css": ["content.css"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
