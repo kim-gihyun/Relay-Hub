@@ -452,7 +452,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     });
     assert.equal(localStatus.status, 200);
     const localStatusJson = await localStatus.json();
-    assert.equal(localStatusJson.version, '0.7.0');
+    assert.equal(localStatusJson.version, '0.7.1');
 
     // Web Bridge endpoint still allows ChatGPT/Claude/Gemini web origins
     const bridgeOk = await fetch(`${started.url}/api/bridge/status`, {
@@ -464,7 +464,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     const diagRes = await fetch(`${started.url}/api/diagnostics`);
     assert.equal(diagRes.status, 200);
     const diag = await diagRes.json();
-    assert.equal(diag.version, '0.7.0');
+    assert.equal(diag.version, '0.7.1');
     assert.equal(diag.agents.length, 3);
     assert.ok(Array.isArray(diag.mcpApps));
 
@@ -611,6 +611,15 @@ test('v0.5.0: Two-Way Web Bridge dispatch (free/paid web tabs), Claude Cowork Fa
   assert.equal(multiRef.sourcePlatform, 'antigravity');
   assert.ok(multiRef.queryTokens.includes('relay'));
   assert.ok(multiRef.extraRefs.some((r) => r.sourcePlatform === 'codex' && r.queryTokens.includes('branch')));
+
+  // 1c. Regression: "continue from the latest antigravity chat and draw me a summary figure" MUST NOT override selected agent (targetAgent stays null!)
+  const stayCodex = detectCrossChatHandoffIntent(
+    'continue from the latest antigravity chat and draw me a summary figure'
+  );
+  assert.ok(stayCodex);
+  assert.equal(stayCodex.sourcePlatform, 'antigravity');
+  assert.equal(stayCodex.targetAgent, null, 'Must keep currently selected composer agent (e.g. Codex) instead of hijacking to Gemini');
+  assert.equal(stayCodex.queryTokens.length, 0, 'Latest antigravity chat should match the most recent antigravity session');
 
   // 2. Non-destructive managed Memory Bus upsert
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-membus-'));

@@ -837,7 +837,7 @@ const STOP_WORDS = new Set([
   'using', 'use', 'take', 'pull', 'load', 'read', 'grab', 'check', 'open', 'summarize', 'make',
   'continue', 'resume', 'pick', 'up', 'where', 'left', 'off', 'chat', 'session', 'chats',
   'conversation', 'thread', 'please', 'can', 'you', 'now', 'into', 'this', 'that', 'smth', 'like',
-  'similar', 'other', 'apps', 'could', 'what', 'about',
+  'similar', 'other', 'apps', 'could', 'what', 'about', 'latest', 'recent', 'last', 'newest', 'previous',
   'antigravity', 'claude', 'code', 'codex', 'chatgpt', 'gemini', 'relayhub',
   'opus', 'sonnet', 'haiku', 'fable', 'astra', 'sol', 'terra', 'luna', 'neon', 'carbon', 'hydrogen',
 ]);
@@ -905,7 +905,17 @@ export function detectCrossChatHandoffIntent(rawPrompt) {
       sourceSegment = prompt.slice(0, idx);
       targetSegment = prompt.slice(idx);
     } else {
-      targetSegment = prompt;
+      // Prompt begins with "continue from <source>..." — only treat an explicit target clause after the source as targetSegment
+      const explicitTargetAfter = prompt.match(/\b(?:using|with|to|via)\s+(?:claude|codex|chatgpt|gpt|gemini|antigravity|opus|sonnet|haiku|fable|astra|sol|terra|luna|neon|carbon|hydrogen)[\w\s.-]{0,36}/i);
+      if (explicitTargetAfter) {
+        sourceSegment = prompt.slice(0, explicitTargetAfter.index);
+        targetSegment = prompt.slice(explicitTargetAfter.index);
+      } else {
+        // Strip trailing task clauses like "and draw me a summary figure" from source matching
+        const andClause = prompt.match(/\s+(?:and|,)\s+(?:draw|make|write|create|build|explain|summarize|fix|help|give|show|tell|plan|review)\b/i);
+        sourceSegment = andClause ? prompt.slice(0, andClause.index) : prompt;
+        targetSegment = '';
+      }
     }
   }
 
@@ -924,9 +934,11 @@ export function detectCrossChatHandoffIntent(rawPrompt) {
 
   let targetAgent = null;
   let targetModel = null;
-  const targetClause = targetSegment || prompt;
-  const targetClauseMatch = targetClause.match(/\b(?:using|with|in|to|via)\s+([a-z0-9._\s-]{2,48})/i);
-  const inspectForTarget = targetClauseMatch ? targetClauseMatch[1] : targetSegment;
+  // ONLY override targetAgent/targetModel when the user explicitly wrote a target clause (e.g. "using claude fable", "with codex", "to gemini")
+  const targetClauseMatch = targetSegment
+    ? targetSegment.match(/\b(?:using|with|in|to|via)\s+([a-z0-9._\s-]{2,48})/i)
+    : null;
+  const inspectForTarget = targetClauseMatch ? targetClauseMatch[1] : '';
 
   if (inspectForTarget && !fanOutAgents) {
     for (const hint of MODEL_HINTS) {
