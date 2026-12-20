@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { DATA_DIR, ROOT_DIR, ensureDataDir } from '../config.mjs';
 import { logEvent } from '../logger.mjs';
 import { resolveDirectCliSpawn } from '../onboarding.mjs';
+import { detectUsageLimit } from '../usage-limits.mjs';
 
 function ensureRelayMcpConfigFile() {
   ensureDataDir();
@@ -36,7 +37,37 @@ function cleanCliStderr(stderr) {
     .trim();
 }
 
-function spawnJsonlCli(command, args, { cwd, stdinText, onLine, onPlainChunk, signal, stripEnvKeys = [], extraEnv = {} }) {
+function formatToolDetail(toolName, input) {
+  const name = String(toolName || 'tool');
+  if (!input || typeof input !== 'object') return name;
+  const pick = (v, max = 64) =>
+    v ? String(v).replace(/\s+/g, ' ').trim().slice(0, max) : '';
+
+  if (input.file_path || input.path || input.Path) {
+    const full = String(input.file_path || input.path || input.Path);
+    const base = full.split(/[\\/]/).slice(-2).join('/');
+    return `${name} ${base}`;
+  }
+  if (input.command || input.CommandLine) {
+    return `${name}: ${pick(input.command || input.CommandLine, 56)}`;
+  }
+  if (input.pattern || input.query || input.Query) {
+    return `${name}: ${pick(input.pattern || input.query || input.Query, 52)}`;
+  }
+  if (input.description || input.prompt || input.Role) {
+    return `${name}: ${pick(input.description || input.Role || input.prompt, 56)}`;
+  }
+  if (input.url) {
+    return `${name}: ${pick(input.url, 56)}`;
+  }
+  return name;
+}
+
+function spawnJsonlCli(
+  command,
+  args,
+  { cwd, stdinText, onLine, onPlainChunk, signal, stripEnvKeys = [], extraEnv = {} }
+) {
   return new Promise((resolve, reject) => {
     const childEnv = { ...process.env, ...extraEnv };
     for (const k of stripEnvKeys) delete childEnv[k];
@@ -103,13 +134,13 @@ function spawnJsonlCli(command, args, { cwd, stdinText, onLine, onPlainChunk, si
     child.on('close', (code) => {
       signal?.removeEventListener('abort', onAbort);
       if (lineBuffer.trim()) processLine(lineBuffer);
+      const cleanedStderr = cleanCliStderr(stderr) || stderr.trim();
       if (code !== 0 && !rawStdout.trim()) {
-        const cleaned = cleanCliStderr(stderr) || stderr.trim();
-        const errMsg = `${command} exited with code ${code}: ${cleaned.slice(-520)}`;
+        const errMsg = `${command} exited with code ${code}: ${cleanedStderr.slice(-520)}`;
         logEvent('error', `cli:${command}`, errMsg);
         return reject(new Error(errMsg));
       }
-      resolve({ rawStdout: rawStdout.trim(), stderr: stderr.trim() });
+      resolve({ rawStdout: rawStdout.trim(), stderr: cleanedStderr, exitCode: code });
     });
 
     if (stdinText) child.stdin.write(stdinText);
@@ -139,14 +170,8 @@ function buildPowerDirective(options = {}) {
 
 function buildAttachmentNote(attachments = []) {
   if (!Array.isArray(attachments) || !attachments.length) return '';
-  const lines = ['[Attached local files/images — inspect directly if needed:]'];
-  for (const a of attachments) {
-    if (a?.path) lines.push(`- ${a.name} (${a.mimeType || 'file'}): ${a.path}`);
-    if (!a?.isImage && a?.text) {
-      lines.push('```', a.text.slice(0, 12000), '```');
-    }
-  }
-  return `${lines.join('\n')}\n\n`;
+  const lines = attachments.map((a) => `- ${a.name} (${a.mimeType}): ${a.filePath}`);
+  return `Attached local files (inspect them directly as needed):\n${lines.join('\n')}\n\n`;
 }
 
 export async function runClaudeCli({
@@ -164,7 +189,7 @@ export async function runClaudeCli({
   const mcpConfig = ensureRelayMcpConfigFile();
 
   if (options.reviewMode) {
-    onActivity?.('Running Claude UltraReview…');
+    onActivity?.({ kind: 'phase', phase: 'research', label: 'Running Claude UltraReview…' });
     const { rawStdout } = await spawnJsonlCli(cliCommand, ['ultrareview'], {
       cwd: workspacePath,
       stdinText: '',
@@ -216,11 +241,17 @@ export async function runClaudeCli({
   let streamedText = '';
   let resultFallback = '';
   let plainFallback = '';
+  let detectedLimit = null;
+  let resultIsError = false;
+  let resultErrorText = '';
+  let thinkingBuf = '';
+  let lastThinkEmit = 0;
+  let needParagraphSep = false;
 
   const finalPrompt = buildPowerDirective(options) + buildAttachmentNote(attachments) + prompt;
-  onActivity?.('Thinking…');
+  onActivity?.({ kind: 'phase', phase: 'reasoning', label: 'Starting Claude Code…' });
 
-  await spawnJsonlCli(cliCommand, args, {
+  const { stderr, exitCode } = await spawnJsonlCli(cliCommand, args, {
     cwd: workspacePath,
     stdinText: finalPrompt,
     signal,
@@ -231,34 +262,101 @@ export async function runClaudeCli({
         ev = JSON.parse(line);
       } catch {
         plainFallback += `${line}\n`;
+        const lim = detectUsageLimit(line);
+        if (lim) detectedLimit = lim;
         return;
+      }
+
+      if (ev.type === 'rate_limit_event' || ev.type === 'error') {
+        const errBlob = JSON.stringify(ev);
+        const lim = detectUsageLimit(ev.error?.message || ev.message || errBlob);
+        if (lim) {
+          detectedLimit = lim;
+          onActivity?.({ kind: 'limit', phase: 'limit', label: `Usage limit · ${lim.resetText}`, detail: lim.reason });
+        }
       }
 
       if (ev.type === 'stream_event' && ev.event) {
         const inner = ev.event;
-        if (inner.type === 'content_block_start') {
+        if (inner.type === 'message_start') {
+          if (streamedText.trim()) needParagraphSep = true;
+          thinkingBuf = '';
+        } else if (inner.type === 'content_block_start') {
           if (inner.content_block?.type === 'tool_use') {
-            onActivity?.(`Using ${inner.content_block.name || 'tool'}…`);
+            const tName = inner.content_block.name || 'tool';
+            const isSub = /^(?:Agent|Task|Subagent|invoke_subagent)$/i.test(tName);
+            onActivity?.({
+              kind: isSub ? 'subagent' : 'tool',
+              phase: 'research',
+              toolName: tName,
+              subagentDelta: isSub ? 1 : 0,
+              label: isSub ? 'Delegating to subagent…' : `Preparing ${tName}…`,
+              ephemeral: true,
+            });
           } else if (inner.content_block?.type === 'thinking') {
-            onActivity?.('Thinking…');
+            onActivity?.({ kind: 'phase', phase: 'reasoning', label: 'Reasoning…', ephemeral: true });
+          } else if (inner.content_block?.type === 'text') {
+            onActivity?.({ kind: 'phase', phase: 'writing', label: 'Writing response…', ephemeral: true });
           }
         } else if (inner.type === 'content_block_delta') {
-          if (inner.delta?.type === 'text_delta' && inner.delta.text) {
-            streamedText += inner.delta.text;
-            onChunk?.(inner.delta.text);
+          if (inner.delta?.type === 'thinking_delta' && inner.delta.thinking) {
+            thinkingBuf += inner.delta.thinking;
+            const now = Date.now();
+            if (now - lastThinkEmit > 850) {
+              lastThinkEmit = now;
+              const snippet = thinkingBuf.replace(/\s+/g, ' ').trim().slice(-140);
+              if (snippet.length > 12) {
+                onActivity?.({ kind: 'thinking', phase: 'reasoning', label: snippet, ephemeral: true });
+              }
+            }
+          } else if (inner.delta?.type === 'text_delta' && inner.delta.text) {
+            const prefix = needParagraphSep ? '\n\n' : '';
+            needParagraphSep = false;
+            streamedText += prefix + inner.delta.text;
+            onChunk?.(prefix + inner.delta.text);
           }
         }
       } else if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
         for (const blk of ev.message.content) {
           if (blk.type === 'tool_use') {
-            onActivity?.(`Running ${blk.name || 'tool'}…`);
+            const tName = blk.name || 'tool';
+            const isSub = /^(?:Agent|Task|Subagent|invoke_subagent)$/i.test(tName);
+            const label = formatToolDetail(tName, blk.input);
+            onActivity?.({
+              kind: isSub ? 'subagent' : 'tool',
+              phase: 'research',
+              toolName: tName,
+              subagentDelta: isSub ? 1 : 0,
+              label,
+            });
+          } else if (blk.type === 'text' && blk.text) {
+            const lim = detectUsageLimit(blk.text);
+            if (lim) detectedLimit = lim;
           }
         }
-      } else if (ev.type === 'result' && typeof ev.result === 'string') {
-        resultFallback = ev.result;
+      } else if (ev.type === 'result') {
+        if (typeof ev.result === 'string') {
+          resultFallback = ev.result;
+          const lim = detectUsageLimit(ev.result);
+          if (lim) detectedLimit = lim;
+        }
+        if (ev.is_error || (ev.subtype && /^error/i.test(ev.subtype))) {
+          resultIsError = true;
+          resultErrorText =
+            (typeof ev.result === 'string' && ev.result) ||
+            (Array.isArray(ev.errors) && ev.errors.join('; ')) ||
+            ev.subtype ||
+            'Claude CLI returned an error';
+          const lim = detectUsageLimit(resultErrorText);
+          if (lim) detectedLimit = lim;
+        }
       }
     },
   });
+
+  if (!detectedLimit && stderr) {
+    detectedLimit = detectUsageLimit(stderr);
+  }
 
   let finalText = streamedText;
   if (!finalText && resultFallback) {
@@ -269,10 +367,28 @@ export async function runClaudeCli({
     onChunk?.(finalText);
   }
 
+  if (!detectedLimit && finalText) {
+    const tailLim = detectUsageLimit(finalText.slice(-400));
+    if (tailLim) detectedLimit = tailLim;
+  }
+
+  // If Claude stopped early due to error/limit with partial or zero text, surface the limit cleanly!
+  if (exitCode !== 0 && !detectedLimit && !finalText) {
+    throw new Error(`claude exited with code ${exitCode}: ${stderr || resultErrorText}`);
+  }
+  if (resultIsError && !detectedLimit && !finalText) {
+    throw new Error(resultErrorText);
+  }
+
   const tags = [effectiveThinking];
   if (perm !== 'default') tags.push(perm);
   if (options.ultraCode) tags.push('ultracode');
-  return { text: finalText, mode: 'cli', model: `${model || 'claude-cli'} · ${tags.join(' · ')}` };
+  return {
+    text: finalText || (detectedLimit ? `Stopped due to Claude usage limit (${detectedLimit.resetText}).` : ''),
+    mode: 'cli',
+    model: `${model || 'claude-cli'} · ${tags.join(' · ')}`,
+    usageLimit: detectedLimit,
+  };
 }
 
 export async function runCodexCli({
@@ -288,11 +404,6 @@ export async function runCodexCli({
   signal,
 }) {
   const args = ['exec', '--skip-git-repo-check', '--json'];
-  for (const a of attachments || []) {
-    if (a?.isImage && a.path) {
-      args.push('--image', a.path);
-    }
-  }
   if (model && model !== 'auto' && model !== 'default') {
     args.push('--model', model);
   }
@@ -310,11 +421,17 @@ export async function runCodexCli({
     args.push('-c', `model_reasoning_effort="${codexEffortMap[effectiveThinking]}"`);
   }
 
+  for (const att of attachments || []) {
+    if (att.isImage && att.filePath && fs.existsSync(att.filePath)) {
+      args.push('--image', att.filePath);
+    }
+  }
+
   const perm = options.permissionMode || 'default';
   if (perm === 'bypass') {
     args.push('--dangerously-bypass-approvals-and-sandbox');
   } else if (perm === 'auto') {
-    args.push('--approve-for-me');
+    args.push('--sandbox', 'workspace-write', '--approve-for-me');
   } else if (perm === 'plan') {
     args.push('--sandbox', 'read-only');
   } else {
@@ -326,13 +443,14 @@ export async function runCodexCli({
 
   let finalText = '';
   let plainFallback = '';
+  let detectedLimit = null;
 
   if (options.reviewMode) {
     args.push('review');
-    onActivity?.('Running Codex review…');
+    onActivity?.({ kind: 'phase', phase: 'research', label: 'Running Codex review…' });
   } else {
     args.push('-');
-    onActivity?.('Reasoning…');
+    onActivity?.({ kind: 'phase', phase: 'reasoning', label: 'Starting Codex…' });
   }
 
   const finalPrompt = options.reviewMode
@@ -343,7 +461,7 @@ export async function runCodexCli({
     ? ['OPENAI_API_KEY']
     : [];
 
-  await spawnJsonlCli(cliCommand, args, {
+  const { stderr } = await spawnJsonlCli(cliCommand, args, {
     cwd: workspacePath,
     stdinText: finalPrompt,
     signal,
@@ -354,23 +472,41 @@ export async function runCodexCli({
         ev = JSON.parse(line);
       } catch {
         if (!/^WARNING:/i.test(line)) plainFallback += `${line}\n`;
+        const lim = detectUsageLimit(line);
+        if (lim) detectedLimit = lim;
         return;
+      }
+
+      if (ev.type === 'error' || ev.type === 'turn.failed') {
+        const msg = ev.message || ev.error?.message || JSON.stringify(ev);
+        const lim = detectUsageLimit(msg);
+        if (lim) {
+          detectedLimit = lim;
+          onActivity?.({ kind: 'limit', phase: 'limit', label: `Usage limit · ${lim.resetText}` });
+        }
       }
 
       const item = ev.item || {};
       if (ev.type === 'item.started') {
         if (item.type === 'command_execution') {
-          const cmd = String(item.command || '').slice(0, 44);
-          onActivity?.(cmd ? `Running: ${cmd}…` : 'Running command…');
+          const cmd = String(item.command || '').replace(/\s+/g, ' ').trim().slice(0, 56);
+          onActivity?.({ kind: 'tool', phase: 'research', toolName: 'Shell', label: cmd ? `Shell: ${cmd}` : 'Running command…' });
         } else if (item.type === 'file_change') {
-          onActivity?.('Editing files…');
+          const f = item.path || item.file_path || '';
+          onActivity?.({ kind: 'tool', phase: 'research', toolName: 'Edit', label: f ? `Edit ${f}` : 'Editing files…' });
         } else if (item.type === 'reasoning') {
-          onActivity?.('Reasoning…');
+          const preview = String(item.text || item.summary || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+          onActivity?.({ kind: 'thinking', phase: 'reasoning', label: preview || 'Reasoning…', ephemeral: true });
         } else if (item.type === 'mcp_tool_call') {
-          onActivity?.(`MCP: ${item.tool || 'tool'}…`);
+          onActivity?.({ kind: 'tool', phase: 'research', toolName: 'MCP', label: `MCP: ${item.tool || 'tool'}` });
+        } else if (item.type === 'web_search') {
+          onActivity?.({ kind: 'tool', phase: 'research', toolName: 'Search', label: `Search: ${String(item.query || '').slice(0, 50)}` });
         }
       } else if (ev.type === 'item.completed') {
-        if (item.type === 'agent_message' || item.type === 'message') {
+        if (item.type === 'reasoning' && (item.text || item.summary)) {
+          const preview = String(item.text || item.summary).replace(/\s+/g, ' ').trim().slice(0, 130);
+          onActivity?.({ kind: 'thinking', phase: 'reasoning', label: preview, ephemeral: true });
+        } else if (item.type === 'agent_message' || item.type === 'message') {
           const txt =
             typeof item.text === 'string'
               ? item.text
@@ -378,6 +514,7 @@ export async function runCodexCli({
                 ? item.content.map((c) => c.text || '').join('\n')
                 : '';
           if (txt) {
+            onActivity?.({ kind: 'phase', phase: 'writing', label: 'Writing response…', ephemeral: true });
             const sep = finalText ? '\n\n' : '';
             finalText += sep + txt;
             onChunk?.(sep + txt);
@@ -390,6 +527,8 @@ export async function runCodexCli({
     },
   });
 
+  if (!detectedLimit && stderr) detectedLimit = detectUsageLimit(stderr);
+
   if (!finalText && plainFallback.trim()) {
     finalText = plainFallback.trim();
     onChunk?.(finalText);
@@ -399,9 +538,10 @@ export async function runCodexCli({
   if (perm !== 'default') tags.push(perm);
   if (options.ultraCode) tags.push('ultracode');
   return {
-    text: finalText,
+    text: finalText || (detectedLimit ? `Stopped due to Codex usage limit (${detectedLimit.resetText}).` : ''),
     mode: 'cli',
     model: `${model || 'codex-cli'} · ${options.reviewMode ? 'review' : tags.join(' · ')}`,
+    usageLimit: detectedLimit,
   };
 }
 
@@ -446,14 +586,15 @@ export async function runGeminiCli({
   let streamedText = '';
   let resultFallback = '';
   let plainFallback = '';
-  onActivity?.('Thinking…');
+  let detectedLimit = null;
+  onActivity?.({ kind: 'phase', phase: 'reasoning', label: 'Starting Gemini…' });
 
   const gemStrip = fs.existsSync(path.join(os.homedir(), '.gemini', 'oauth_creds.json'))
     ? ['GEMINI_API_KEY', 'GOOGLE_API_KEY']
     : [];
 
   try {
-    await spawnJsonlCli(cliCommand, args, {
+    const { stderr } = await spawnJsonlCli(cliCommand, args, {
       cwd: workspacePath,
       stdinText: depthHint + prompt,
       signal,
@@ -465,12 +606,16 @@ export async function runGeminiCli({
           ev = JSON.parse(line);
         } catch {
           plainFallback += `${line}\n`;
+          const lim = detectUsageLimit(line);
+          if (lim) detectedLimit = lim;
           return;
         }
 
         if (ev.type === 'tool_use' || ev.type === 'tool_call') {
-          onActivity?.(`Using ${ev.tool_name || ev.name || 'tool'}…`);
+          const label = formatToolDetail(ev.tool_name || ev.name || 'tool', ev.parameters || ev.args || ev.input);
+          onActivity?.({ kind: 'tool', phase: 'research', toolName: ev.tool_name || ev.name || 'tool', label });
         } else if (ev.type === 'message' && ev.role === 'assistant' && typeof ev.content === 'string') {
+          onActivity?.({ kind: 'phase', phase: 'writing', label: 'Writing response…', ephemeral: true });
           streamedText += ev.content;
           onChunk?.(ev.content);
         } else if (typeof ev.delta === 'string') {
@@ -481,6 +626,7 @@ export async function runGeminiCli({
         }
       },
     });
+    if (!detectedLimit && stderr) detectedLimit = detectUsageLimit(stderr);
   } catch (err) {
     const msg = String(err?.message || '');
     if (/no longer supported for Gemini Code Assist for individuals/i.test(msg)) {
@@ -503,5 +649,10 @@ export async function runGeminiCli({
   const tags = [effectiveThinking];
   if (perm !== 'default') tags.push(perm);
   if (options.ultraCode) tags.push('ultracode');
-  return { text: finalText, mode: 'cli', model: `${model || 'gemini-cli'} · ${tags.join(' · ')}` };
+  return {
+    text: finalText || (detectedLimit ? `Stopped due to Gemini usage limit (${detectedLimit.resetText}).` : ''),
+    mode: 'cli',
+    model: `${model || 'gemini-cli'} · ${tags.join(' · ')}`,
+    usageLimit: detectedLimit,
+  };
 }

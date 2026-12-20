@@ -2341,3 +2341,256 @@ body.spotlight-mode .chat-stream {
   background: var(--claude-tint);
   color: var(--claude);
 }
+
+/* v0.7.0: Live Agent Activity Map, Top Active Strip, Trace & Usage Limits */
+.live-agents-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 28px;
+  border-bottom: 1px solid var(--line);
+  background: var(--rail);
+  backdrop-filter: blur(14px);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.live-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 11px;
+  border-radius: 99px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  font-size: 11.5px;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.live-agent-chip .live-chip-action {
+  color: var(--ink-2);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-agent-chip .live-chip-stats {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.activity-map {
+  margin-bottom: 12px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.activity-map-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.activity-map-current {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.activity-map-current .activity-label {
+  max-width: 360px;
+}
+
+.activity-map-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.activity-phases {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.activity-phase-step {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.activity-phase-bar {
+  height: 2.5px;
+  border-radius: 99px;
+  background: var(--line-strong);
+  overflow: hidden;
+  position: relative;
+}
+
+.activity-phase-step.done .activity-phase-bar {
+  background: var(--codex);
+}
+
+.activity-phase-step.active .activity-phase-bar {
+  background: linear-gradient(90deg, var(--claude), var(--codex), var(--gemini));
+  animation: activity-pulse 1.5s ease-in-out infinite;
+}
+
+.activity-phase-name {
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.activity-phase-step.active .activity-phase-name,
+.activity-phase-step.done .activity-phase-name {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.activity-thinking-line {
+  font-size: 11.5px;
+  font-style: italic;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-left: 2px;
+}
+
+.activity-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.activity-feed-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.activity-feed-time {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.activity-feed-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
+
+.activity-feed-badge.subagent {
+  background: var(--gemini-tint);
+  border-color: var(--gemini-border);
+  color: var(--gemini);
+}
+
+.activity-feed-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-summary {
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-muted);
+  padding: 5px 10px;
+}
+
+.trace-summary summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.trace-summary summary::-webkit-details-marker {
+  display: none;
+}
+
+.trace-summary .activity-feed {
+  margin-top: 6px;
+}
+
+/* Usage / Rate Limit Indicators */
+.mode-badge.limit-badge {
+  background: rgba(198, 62, 72, 0.14);
+  color: var(--danger);
+  border: 1px solid rgba(198, 62, 72, 0.34);
+  cursor: pointer;
+}
+
+.limit-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: rgba(198, 62, 72, 0.09);
+  border: 1px solid rgba(198, 62, 72, 0.28);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.composer-limit-banner {
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto 8px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: rgba(198, 62, 72, 0.09);
+  border: 1px solid rgba(198, 62, 72, 0.28);
+  color: var(--danger);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.composer-limit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}

@@ -120,6 +120,8 @@ const el = {
   headerWorkspacePill: document.getElementById('header-workspace-pill'),
   headerBranchPill: document.getElementById('header-branch-pill'),
   chatStream: document.getElementById('chat-stream'),
+  liveAgentsBar: document.getElementById('live-agents-bar'),
+  composerLimitBanner: document.getElementById('composer-limit-banner'),
   attachedFilesBar: document.getElementById('attached-files-bar'),
   routingHint: document.getElementById('routing-hint'),
   promptInput: document.getElementById('prompt-input'),
@@ -420,6 +422,27 @@ function updateRoutingUi() {
     const modeTag = info ? ` (${info.resolvedMode.toUpperCase()})` : '';
     el.routingHint.textContent = `Sending to ${AGENT_META[state.selectedAgent].short}${modeTag}`;
   }
+  renderComposerLimitBanner();
+}
+
+function renderComposerLimitBanner() {
+  if (!el.composerLimitBanner || !state.status?.agents) return;
+  const agId = !state.compareMode && !state.consensusMode && state.selectedAgent !== 'auto' ? state.selectedAgent : null;
+  const lim = agId ? state.status.agents[agId]?.usageLimit : null;
+  if (!lim) {
+    el.composerLimitBanner.classList.add('hidden');
+    el.composerLimitBanner.innerHTML = '';
+    return;
+  }
+  const alts = ['claude', 'codex', 'gemini'].filter((id) => id !== agId && !state.status.agents[id]?.usageLimit);
+  el.composerLimitBanner.innerHTML = `
+    <span><strong>${escapeHtml(AGENT_META[agId].short)} usage limit reached</strong>${lim.resetText ? ` · ${escapeHtml(lim.resetText)}` : ''}</span>
+    <span class="composer-limit-actions">
+      ${alts.map((id) => `<button type="button" class="continue-chip" data-switch-agent="${id}"><span class="dot dot-${id}"></span>Use ${AGENT_META[id].short}</button>`).join('')}
+      <button type="button" class="link-btn" data-clear-limit="${agId}" title="Dismiss limit flag">Clear</button>
+    </span>
+  `;
+  el.composerLimitBanner.classList.remove('hidden');
 }
 
 function renderStatus() {
@@ -433,15 +456,19 @@ function renderStatus() {
   el.agentStatusList.innerHTML = agents
     .map((a) => {
       const isLive = a.resolvedMode === 'api' || a.resolvedMode === 'cli' || a.resolvedMode === 'web';
-      const badgeClass = isLive ? `live-${a.id}` : '';
-      const badgeText = a.resolvedMode === 'sim' ? 'SIM' : a.resolvedMode.toUpperCase();
+      const hasLimit = Boolean(a.usageLimit?.limited);
+      const badgeClass = hasLimit ? 'limit-badge' : isLive ? `live-${a.id}` : '';
+      const badgeText = hasLimit ? 'LIMIT' : a.resolvedMode === 'sim' ? 'SIM' : a.resolvedMode.toUpperCase();
+      const titleText = hasLimit
+        ? `${AGENT_META[a.id].short} usage limit: ${a.usageLimit.resetText || a.usageLimit.reason} (click LIMIT to clear)`
+        : `${a.model}${a.webBridgeConnected ? ' · Live Browser Tab' : ''}`;
       return `
-        <div class="agent-status-row" title="${escapeHtml(a.model)}${a.webBridgeConnected ? ' · Live Browser Tab' : ''}">
+        <div class="agent-status-row" title="${escapeHtml(titleText)}">
           <div class="agent-status-left">
             <span class="dot dot-${a.id}"></span>
             <span>${escapeHtml(AGENT_META[a.id].short)}</span>
           </div>
-          <span class="mode-badge ${badgeClass}">${badgeText}</span>
+          <span class="mode-badge ${badgeClass}" ${hasLimit ? `data-clear-limit="${a.id}"` : ''}>${badgeText}</span>
         </div>
       `;
     })
@@ -604,6 +631,34 @@ function renderTurnElement(turn) {
         </div>`
       : '';
 
+  const limitBannerHtml = meta.usageLimit
+    ? `<div class="limit-banner">
+        <span><strong>Usage limit reached</strong>${meta.usageLimit.resetText ? ` · ${escapeHtml(meta.usageLimit.resetText)}` : ''}</span>
+        <span class="mono" style="font-size:10.5px;opacity:0.85">${escapeHtml(AGENT_META[turn.agent]?.short || turn.agent)}</span>
+      </div>`
+    : '';
+
+  const traceHtml =
+    turn.role === 'assistant' && meta.activityTrace?.steps?.length
+      ? `<details class="trace-summary">
+          <summary>
+            <span>${meta.activityTrace.stepCount || meta.activityTrace.steps.length} steps${meta.activityTrace.subagentCount ? ` · ${meta.activityTrace.subagentCount} subagent(s)` : ''}${meta.durationMs ? ` · ${formatDurationShort(meta.durationMs)}` : ''}</span>
+            <span>Process map ▾</span>
+          </summary>
+          <div class="activity-feed">
+            ${meta.activityTrace.steps
+              .map(
+                (s) => `<div class="activity-feed-row">
+                  <span class="activity-feed-time">${formatDurationShort(s.elapsedMs || 0)}</span>
+                  <span class="activity-feed-badge ${s.kind === 'subagent' ? 'subagent' : ''}">${escapeHtml(s.toolName || s.kind || 'step')}</span>
+                  <span class="activity-feed-text">${escapeHtml(s.label)}</span>
+                </div>`
+              )
+              .join('')}
+          </div>
+        </details>`
+      : '';
+
   block.innerHTML = `
     <div class="turn-header">
       <div class="turn-author" data-agent="${escapeHtml(turn.agent)}">
@@ -617,10 +672,104 @@ function renderTurnElement(turn) {
         <span>${telemetry.join(' · ')}</span>
       </div>
     </div>
+    ${limitBannerHtml}
+    ${traceHtml}
     <div class="turn-body">${renderMarkdown(turn.content)}${userThumbs}</div>
     ${continueRow}
   `;
   return block;
+}
+
+function formatDurationShort(ms) {
+  const secs = Math.max(0, Math.floor((ms || 0) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+function formatClock(ms) {
+  const secs = Math.max(0, Math.floor((ms || 0) / 1000));
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function estimateRemainingLabel(entry, elapsedMs) {
+  const baseByDepth = { minimal: 12000, low: 20000, medium: 40000, high: 75000, xhigh: 150000, max: 240000 };
+  let expectedMs = baseByDepth[entry.thinking || 'high'] || 60000;
+  if (entry.ultraCode) expectedMs = Math.max(expectedMs, 240000);
+  if (entry.subagentCount > 0) expectedMs += entry.subagentCount * 45000;
+  if (entry.phase === 'writing') {
+    return '~10s est.';
+  }
+  const rem = expectedMs - elapsedMs;
+  if (rem <= 8000) return 'wrapping up…';
+  return `~${formatDurationShort(rem)} est.`;
+}
+
+function buildLiveActivityMapEl(agentId) {
+  const wrap = document.createElement('div');
+  wrap.className = 'activity-map';
+  wrap.innerHTML = `
+    <div class="activity-map-head">
+      <div class="activity-map-current">
+        <span class="activity-dot dot-${escapeHtml(agentId)}"></span>
+        <span class="activity-label">Connecting…</span>
+      </div>
+      <div class="activity-map-stats">
+        <span class="stat-elapsed">00:00</span>
+        <span class="stat-steps">0 steps</span>
+        <span class="stat-subagents hidden"></span>
+        <span class="stat-eta"></span>
+      </div>
+    </div>
+    <div class="activity-phases">
+      <div class="activity-phase-step done" data-phase="context"><div class="activity-phase-bar"></div><span class="activity-phase-name">Context</span></div>
+      <div class="activity-phase-step active" data-phase="research"><div class="activity-phase-bar"></div><span class="activity-phase-name">Research &amp; Tools</span></div>
+      <div class="activity-phase-step" data-phase="reasoning"><div class="activity-phase-bar"></div><span class="activity-phase-name">Reasoning</span></div>
+      <div class="activity-phase-step" data-phase="writing"><div class="activity-phase-bar"></div><span class="activity-phase-name">Writing</span></div>
+    </div>
+    <div class="activity-thinking-line hidden"></div>
+    <div class="activity-feed hidden"></div>
+  `;
+  return wrap;
+}
+
+function updatePhaseRail(mapEl, phase) {
+  const order = ['context', 'research', 'reasoning', 'writing'];
+  const idx = Math.max(1, order.indexOf(phase || 'research'));
+  mapEl.querySelectorAll('.activity-phase-step').forEach((stepEl) => {
+    const pIdx = order.indexOf(stepEl.dataset.phase);
+    stepEl.classList.toggle('done', pIdx < idx);
+    stepEl.classList.toggle('active', pIdx === idx);
+  });
+}
+
+function renderLiveAgentsBar(liveStreams) {
+  if (!el.liveAgentsBar) return;
+  if (!liveStreams || liveStreams.size === 0) {
+    el.liveAgentsBar.classList.add('hidden');
+    el.liveAgentsBar.innerHTML = '';
+    return;
+  }
+  const now = Date.now();
+  el.liveAgentsBar.innerHTML = [...liveStreams.values()]
+    .map((entry) => {
+      const elapsed = now - entry.startedAt;
+      const eta = estimateRemainingLabel(entry, elapsed);
+      const sub = entry.subagentCount ? ` · ${entry.subagentCount} sub` : '';
+      return `
+        <div class="live-agent-chip">
+          <span class="activity-dot dot-${escapeHtml(entry.agent)}"></span>
+          <strong>${escapeHtml(AGENT_META[entry.agent]?.short || entry.agent)}</strong>
+          <span class="live-chip-action">${escapeHtml(entry.currentLabel || 'Working…')}</span>
+          <span class="live-chip-stats">${entry.stepCount} steps${sub} · ${formatClock(elapsed)} · ${eta}</span>
+        </div>
+      `;
+    })
+    .join('');
+  el.liveAgentsBar.classList.remove('hidden');
 }
 
 function renderTurns() {
@@ -893,6 +1042,15 @@ async function sendMessage(rawPrompt, overrideAgents = null, extraBody = {}) {
   el.btnStop.classList.remove('hidden');
 
   const liveStreams = new Map();
+  const liveTickTimer = setInterval(() => {
+    const now = Date.now();
+    for (const entry of liveStreams.values()) {
+      const elapsed = now - entry.startedAt;
+      if (entry.statElapsedEl) entry.statElapsedEl.textContent = formatClock(elapsed);
+      if (entry.statEtaEl) entry.statEtaEl.textContent = estimateRemainingLabel(entry, elapsed);
+    }
+    renderLiveAgentsBar(liveStreams);
+  }, 1000);
 
   try {
     const res = await fetch(`/api/missions/${encodeURIComponent(state.activeMissionId)}/chat`, {
@@ -965,11 +1123,8 @@ async function sendMessage(rawPrompt, overrideAgents = null, extraBody = {}) {
           };
           const node = renderTurnElement(placeholder);
           const bodyEl = node.querySelector('.turn-body');
-          const activityEl = document.createElement('div');
-          activityEl.className = 'activity-pill hidden';
-          activityEl.innerHTML = '<span class="activity-dot"></span><span class="activity-label"></span>';
-          bodyEl.parentNode.insertBefore(activityEl, bodyEl);
-          const activityLabelEl = activityEl.querySelector('.activity-label');
+          const activityMapEl = buildLiveActivityMapEl(payload.agent);
+          bodyEl.parentNode.insertBefore(activityMapEl, bodyEl);
           bodyEl.classList.add('streaming-cursor');
           if (payload.compareGroupId) {
             let wrap = el.chatStream.querySelector(`.compare-group-wrap[data-compare-group="${payload.compareGroupId}"]`);
@@ -986,24 +1141,92 @@ async function sendMessage(rawPrompt, overrideAgents = null, extraBody = {}) {
           } else {
             el.chatStream.appendChild(node);
           }
-          liveStreams.set(payload.streamId, { node, bodyEl, activityEl, activityLabelEl, text: '' });
+          liveStreams.set(payload.streamId, {
+            node,
+            bodyEl,
+            agent: payload.agent,
+            thinking: payload.thinking || 'high',
+            ultraCode: Boolean(payload.ultraCode),
+            startedAt: payload.startedAt || Date.now(),
+            stepCount: 0,
+            subagentCount: 0,
+            phase: 'research',
+            currentLabel: 'Starting…',
+            activityMapEl,
+            activityLabelEl: activityMapEl.querySelector('.activity-label'),
+            statElapsedEl: activityMapEl.querySelector('.stat-elapsed'),
+            statStepsEl: activityMapEl.querySelector('.stat-steps'),
+            statSubagentsEl: activityMapEl.querySelector('.stat-subagents'),
+            statEtaEl: activityMapEl.querySelector('.stat-eta'),
+            thinkingLineEl: activityMapEl.querySelector('.activity-thinking-line'),
+            feedEl: activityMapEl.querySelector('.activity-feed'),
+            text: '',
+          });
+          renderLiveAgentsBar(liveStreams);
           el.chatStream.scrollTop = el.chatStream.scrollHeight;
         } else if (eventName === 'activity') {
           const entry = liveStreams.get(payload.streamId);
           if (entry && payload.label) {
-            entry.activityLabelEl.textContent = payload.label;
-            entry.activityEl.classList.remove('hidden');
+            if (payload.phase) {
+              entry.phase = payload.phase;
+              updatePhaseRail(entry.activityMapEl, payload.phase);
+            }
+            if (typeof payload.stepCount === 'number') {
+              entry.stepCount = payload.stepCount;
+              entry.statStepsEl.textContent = `${payload.stepCount} step${payload.stepCount === 1 ? '' : 's'}`;
+            }
+            if (typeof payload.subagentCount === 'number' && payload.subagentCount > 0) {
+              entry.subagentCount = payload.subagentCount;
+              entry.statSubagentsEl.textContent = `${payload.subagentCount} subagent${payload.subagentCount === 1 ? '' : 's'}`;
+              entry.statSubagentsEl.classList.remove('hidden');
+            }
+            if (payload.kind === 'thinking') {
+              entry.thinkingLineEl.textContent = `“${payload.label}”`;
+              entry.thinkingLineEl.classList.remove('hidden');
+            } else {
+              entry.currentLabel = payload.label;
+              entry.activityLabelEl.textContent = payload.label;
+              if (!payload.ephemeral) {
+                entry.feedEl.classList.remove('hidden');
+                const row = document.createElement('div');
+                row.className = 'activity-feed-row';
+                row.innerHTML = `
+                  <span class="activity-feed-time">${formatClock(payload.elapsedMs || Date.now() - entry.startedAt)}</span>
+                  <span class="activity-feed-badge ${payload.kind === 'subagent' ? 'subagent' : ''}">${escapeHtml(payload.toolName || payload.kind || 'step')}</span>
+                  <span class="activity-feed-text">${escapeHtml(payload.label)}</span>
+                `;
+                entry.feedEl.appendChild(row);
+                while (entry.feedEl.children.length > 35) entry.feedEl.firstElementChild?.remove();
+                entry.feedEl.scrollTop = entry.feedEl.scrollHeight;
+              }
+            }
+            renderLiveAgentsBar(liveStreams);
             el.chatStream.scrollTop = el.chatStream.scrollHeight;
           }
+        } else if (eventName === 'usage_limit') {
+          if (state.status?.agents?.[payload.agent]) {
+            state.status.agents[payload.agent].usageLimit = payload.usageLimit;
+            renderStatus();
+          }
+          showToast(`${AGENT_META[payload.agent]?.short || payload.agent} usage limit reached (${payload.usageLimit?.resetText || 'try another agent'})`);
         } else if (eventName === 'chunk') {
           const entry = liveStreams.get(payload.streamId);
           if (entry) {
+            if (entry.phase !== 'writing') {
+              entry.phase = 'writing';
+              entry.currentLabel = 'Writing response…';
+              entry.activityLabelEl.textContent = 'Writing response…';
+              updatePhaseRail(entry.activityMapEl, 'writing');
+              renderLiveAgentsBar(liveStreams);
+            }
             entry.text += payload.delta;
             entry.bodyEl.innerHTML = renderMarkdown(entry.text);
             el.chatStream.scrollTop = el.chatStream.scrollHeight;
           }
         } else if (eventName === 'agent_done' || eventName === 'agent_error') {
           const entry = liveStreams.get(payload.streamId);
+          liveStreams.delete(payload.streamId);
+          renderLiveAgentsBar(liveStreams);
           const finalTurn = payload.turn;
           if (finalTurn) {
             state.turns.push(finalTurn);
@@ -1029,6 +1252,9 @@ async function sendMessage(rawPrompt, overrideAgents = null, extraBody = {}) {
       showToast(`Error: ${err.message}`);
     }
   } finally {
+    clearInterval(liveTickTimer);
+    liveStreams.clear();
+    renderLiveAgentsBar(liveStreams);
     state.streaming = false;
     state.abortController = null;
     state.uploadedAttachments = [];
@@ -2382,6 +2608,29 @@ el.btnSyncNativeMemory?.addEventListener('click', async () => {
     showToast(`Native sync failed: ${err.message}`);
   } finally {
     el.btnSyncNativeMemory.disabled = false;
+  }
+});
+
+// Clear usage limit badges (from sidebar or composer) & quick-switch from composer limit banner
+document.addEventListener('click', async (e) => {
+  const clearLim = e.target.closest('[data-clear-limit]');
+  if (clearLim) {
+    const agId = clearLim.dataset.clearLimit;
+    try {
+      await api(`/api/usage-limits/${encodeURIComponent(agId)}`, { method: 'DELETE' });
+      if (state.status?.agents?.[agId]) state.status.agents[agId].usageLimit = null;
+      renderStatus();
+      showToast(`Cleared ${AGENT_META[agId]?.short || agId} limit flag`);
+    } catch {}
+    return;
+  }
+  const swBtn = e.target.closest('[data-switch-agent]');
+  if (swBtn) {
+    state.compareMode = false;
+    state.consensusMode = false;
+    state.selectedAgent = swBtn.dataset.switchAgent;
+    updateRoutingUi();
+    el.promptInput?.focus();
   }
 });
 

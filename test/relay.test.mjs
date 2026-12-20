@@ -16,6 +16,12 @@ import { detectCrossChatHandoffIntent } from '../src/harvester.mjs';
 import { CONFIG_PATH, DATA_DIR, DEFAULT_CONFIG, loadConfig, saveConfig } from '../src/config.mjs';
 import { upsertManagedBlock, MARKER_START, MARKER_END } from '../src/memory-sync.mjs';
 import { clearWebBridgeState } from '../src/web-bridge.mjs';
+import {
+  clearAllUsageLimitsCache,
+  clearUsageLimit,
+  detectUsageLimit,
+  recordUsageLimit,
+} from '../src/usage-limits.mjs';
 
 function makeTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-test-'));
@@ -446,7 +452,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     });
     assert.equal(localStatus.status, 200);
     const localStatusJson = await localStatus.json();
-    assert.equal(localStatusJson.version, '0.6.0');
+    assert.equal(localStatusJson.version, '0.7.0');
 
     // Web Bridge endpoint still allows ChatGPT/Claude/Gemini web origins
     const bridgeOk = await fetch(`${started.url}/api/bridge/status`, {
@@ -458,7 +464,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     const diagRes = await fetch(`${started.url}/api/diagnostics`);
     assert.equal(diagRes.status, 200);
     const diag = await diagRes.json();
-    assert.equal(diag.version, '0.6.0');
+    assert.equal(diag.version, '0.7.0');
     assert.equal(diag.agents.length, 3);
     assert.ok(Array.isArray(diag.mcpApps));
 
@@ -741,6 +747,44 @@ test('v0.5.0: Two-Way Web Bridge dispatch (free/paid web tabs), Claude Cowork Fa
     });
   } finally {
     clearWebBridgeState();
+    await relay.stop();
+    cleanup();
+  }
+});
+
+test('v0.7.0: Usage-limit detection, reset parsing, LIMIT status API, and live activity SSE metadata', async () => {
+  clearAllUsageLimitsCache();
+
+  // 1. Detect usage limits across Claude, Codex, and Gemini error/result messages
+  const claudeLim = detectUsageLimit("You've hit your limit · resets 5pm");
+  assert.ok(claudeLim?.limited);
+  assert.ok(/resets 5pm/i.test(claudeLim.resetText));
+
+  const geminiLim = detectUsageLimit('An unexpected critical error occurred: Resource has been exhausted (Status: 429)');
+  assert.ok(geminiLim?.limited);
+
+  const codexLim = detectUsageLimit('HTTP 429 rate_limit_exceeded — try again in 2 hours');
+  assert.ok(codexLim?.limited);
+  assert.ok(codexLim.resetAt);
+
+  assert.equal(detectUsageLimit('Everything built cleanly with 10/10 passing tests.'), null);
+
+  // 2. Server surfaces usageLimit in /api/status and clears via DELETE /api/usage-limits/:agent
+  const { store, cleanup } = makeTempDb();
+  const relay = createRelayServer({ store, port: 0, host: '127.0.0.1', enableWatcher: false });
+  const { url } = await relay.start();
+  try {
+    recordUsageLimit('claude', claudeLim);
+    const st1 = await (await fetch(`${url}/api/status`)).json();
+    assert.equal(st1.agents.claude.usageLimit.limited, true);
+    assert.ok(/resets 5pm/i.test(st1.agents.claude.usageLimit.resetText));
+
+    const delRes = await fetch(`${url}/api/usage-limits/claude`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    const st2 = await (await fetch(`${url}/api/status`)).json();
+    assert.equal(st2.agents.claude.usageLimit, null);
+  } finally {
+    clearUsageLimit('claude');
     await relay.stop();
     cleanup();
   }

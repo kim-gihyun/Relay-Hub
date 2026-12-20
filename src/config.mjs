@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { decryptSecret, encryptSecret } from './crypto-store.mjs';
 import { isWebBridgeReadyForAgent } from './web-bridge.mjs';
+import { getUsageLimits } from './usage-limits.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
@@ -398,6 +399,7 @@ export function detectCli(command) {
 
 export function getAgentRuntimeStatus(cfg = loadConfig(), liveByAgent = liveModelCache.byAgent) {
   const cachedCodex = loadCachedCodexModels();
+  const activeLimits = getUsageLimits();
   const result = {};
   for (const [id, agent] of Object.entries(cfg.agents)) {
     const cli = detectCli(agent.cliCommand);
@@ -458,6 +460,7 @@ export function getAgentRuntimeStatus(cfg = loadConfig(), liveByAgent = liveMode
       cliPath: cli.path,
       hasApiKey,
       webBridgeConnected,
+      usageLimit: activeLimits[id] || null,
     };
   }
   return result;

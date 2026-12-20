@@ -55,6 +55,12 @@ import {
   recordWebTabHeartbeat,
   saveWebExternalSession,
 } from './web-bridge.mjs';
+import {
+  clearUsageLimit,
+  detectUsageLimit,
+  getUsageLimits,
+  recordUsageLimit,
+} from './usage-limits.mjs';
 import { scrubSecrets } from './scrubber.mjs';
 import {
   getOnboardingStatus,
@@ -423,6 +429,16 @@ export function createRelayServer({
         const body = await readJsonBody(req);
         const result = openUrlInForeground(body.url);
         return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      const clearLimitMatch = pathname.match(/^\/api\/usage-limits\/([^/]+)$/);
+      if (clearLimitMatch && req.method === 'DELETE') {
+        clearUsageLimit(clearLimitMatch[1]);
+        return sendJson(res, 200, { ok: true, usageLimits: getUsageLimits() });
+      }
+
+      if (pathname === '/api/usage-limits' && req.method === 'GET') {
+        return sendJson(res, 200, { usageLimits: getUsageLimits() });
       }
 
       if (pathname === '/api/onboarding/update-clis' && req.method === 'POST') {
@@ -957,10 +973,31 @@ export function createRelayServer({
 
           const fullPrompt = formatHandoffPrompt(compiled.packet, stepPrompt);
           const streamId = `stream_${agentId}_${Date.now()}_${stepIndex}`;
+          const stepStartedAt = Date.now();
+          const activitySteps = [];
+          let stepCount = 0;
+          let subagentCount = 0;
+          let currentPhase = 'context';
+
+          const targetModel =
+            extraMeta.modelOverride ||
+            modelOverrides[agentId] ||
+            (routing.agents.length === 1 ? singleModelOverride : null) ||
+            cfg.agents[agentId]?.model ||
+            null;
+          const targetThinking =
+            thinkingOverrides[agentId] ||
+            (routing.agents.length === 1 ? singleThinkingOverride : null) ||
+            cfg.agents[agentId]?.thinking ||
+            'high';
+          const targetOptions = optionsOverrides[agentId] || cfg.agents[agentId]?.options || {};
 
           sendSse(res, 'agent_start', {
             streamId,
             agent: agentId,
+            model: targetModel,
+            thinking: targetOptions?.ultraCode ? 'max' : targetThinking,
+            ultraCode: Boolean(targetOptions?.ultraCode),
             stepIndex,
             totalSteps,
             handoffTokens: compiled.approxTokens,
@@ -968,17 +1005,42 @@ export function createRelayServer({
             stageLabel: extraMeta.stageLabel || null,
             compareGroupId: extraMeta.compareGroupId || null,
             compareSlotLabel: extraMeta.compareSlotLabel || null,
+            startedAt: stepStartedAt,
           });
 
+          const emitStructuredActivity = (rawAct) => {
+            const act =
+              typeof rawAct === 'string'
+                ? { kind: 'tool', phase: 'research', label: rawAct }
+                : rawAct || {};
+            if (act.phase) currentPhase = act.phase;
+            if (!act.ephemeral) {
+              stepCount += 1;
+              if (act.subagentDelta) subagentCount += act.subagentDelta;
+              activitySteps.push({
+                ts: new Date().toISOString(),
+                elapsedMs: Date.now() - stepStartedAt,
+                kind: act.kind || 'tool',
+                toolName: act.toolName || '',
+                label: String(act.label || '').slice(0, 140),
+              });
+              if (activitySteps.length > 60) activitySteps.shift();
+            }
+            sendSse(res, 'activity', {
+              streamId,
+              agent: agentId,
+              kind: act.kind || 'tool',
+              phase: currentPhase,
+              toolName: act.toolName || '',
+              label: String(act.label || '').slice(0, 160),
+              ephemeral: Boolean(act.ephemeral),
+              stepCount,
+              subagentCount,
+              elapsedMs: Date.now() - stepStartedAt,
+            });
+          };
+
           try {
-            const targetModel =
-              extraMeta.modelOverride ||
-              modelOverrides[agentId] ||
-              (routing.agents.length === 1 ? singleModelOverride : null) ||
-              null;
-            const targetThinking =
-              thinkingOverrides[agentId] || (routing.agents.length === 1 ? singleThinkingOverride : null) || null;
-            const targetOptions = optionsOverrides[agentId] || null;
             const result = await executeAgentTurn({
               agentId,
               modelOverride: targetModel,
@@ -994,9 +1056,7 @@ export function createRelayServer({
               onChunk: (delta) => {
                 sendSse(res, 'chunk', { streamId, agent: agentId, delta });
               },
-              onActivity: (label) => {
-                sendSse(res, 'activity', { streamId, agent: agentId, label });
-              },
+              onActivity: emitStructuredActivity,
             });
 
             let worktreeChanges = null;
@@ -1006,12 +1066,38 @@ export function createRelayServer({
               if (captured.hasChanges) {
                 worktreeChanges = captured;
                 if (cfg.compareVerifyCommand) {
-                  sendSse(res, 'activity', { streamId, agent: agentId, label: `Verifying (${cfg.compareVerifyCommand})...` });
+                  emitStructuredActivity({
+                    kind: 'tool',
+                    phase: 'research',
+                    toolName: 'Verify',
+                    label: `Verifying (${cfg.compareVerifyCommand})…`,
+                  });
                   worktreeVerify = verifyWorktree(tempWorktree, cfg.compareVerifyCommand);
                 }
               }
               removeAgentWorktree(freshMission.workspace_path, tempWorktree);
             }
+
+            // Detect usage/rate limits even when CLI exited 0 with partial text!
+            const usageLimit = result.usageLimit || detectUsageLimit(result.text?.slice(-400));
+            let savedLimit = null;
+            if (usageLimit) {
+              savedLimit = recordUsageLimit(agentId, usageLimit);
+              sendSse(res, 'usage_limit', { agent: agentId, usageLimit: savedLimit });
+            } else {
+              clearUsageLimit(agentId);
+            }
+
+            const failoverCandidates = savedLimit ? AGENT_IDS.filter((id) => id !== agentId) : null;
+            const activityTrace =
+              activitySteps.length > 0
+                ? {
+                    stepCount,
+                    subagentCount,
+                    durationMs: result.durationMs || Date.now() - stepStartedAt,
+                    steps: activitySteps.slice(-40),
+                  }
+                : null;
 
             const savedTurn = store.addTurn({
               missionId,
@@ -1032,6 +1118,13 @@ export function createRelayServer({
                 compareGroupId: extraMeta.compareGroupId || null,
                 compareSlotLabel: extraMeta.compareSlotLabel || null,
                 consensusSynthesis: Boolean(extraMeta.consensusSynthesis),
+                activityTrace,
+                usageLimit: savedLimit,
+                error: Boolean(savedLimit),
+                isRateLimit: Boolean(savedLimit),
+                failedAgent: savedLimit ? agentId : null,
+                failedPrompt: savedLimit ? stepPrompt : null,
+                failoverCandidates,
               },
             });
 
@@ -1067,6 +1160,7 @@ export function createRelayServer({
               streamId,
               turn: savedTurn,
               extractedMemories: savedMems,
+              usageLimit: savedLimit,
             });
             return savedTurn;
           } catch (err) {
@@ -1074,17 +1168,37 @@ export function createRelayServer({
               removeAgentWorktree(freshMission.workspace_path, tempWorktree);
             }
             const errMsg = String(err?.message || err);
-            const isRateLimit = /429|rate.?limit|quota|overloaded|capacity|exhausted/i.test(errMsg);
+            const detectedLim = detectUsageLimit(errMsg);
+            const isRateLimit = Boolean(detectedLim) || /429|rate.?limit|quota|overloaded|capacity|exhausted/i.test(errMsg);
+            let savedLimit = null;
+            if (isRateLimit) {
+              savedLimit = recordUsageLimit(
+                agentId,
+                detectedLim || { reason: errMsg, resetText: 'Limit reached' }
+              );
+              sendSse(res, 'usage_limit', { agent: agentId, usageLimit: savedLimit });
+            }
             const failoverCandidates = AGENT_IDS.filter((id) => id !== agentId);
+            const activityTrace =
+              activitySteps.length > 0
+                ? {
+                    stepCount,
+                    subagentCount,
+                    durationMs: Date.now() - stepStartedAt,
+                    steps: activitySteps.slice(-40),
+                  }
+                : null;
             const errorTurn = store.addTurn({
               missionId,
               role: 'assistant',
               agent: agentId,
               mode: 'error',
-              content: `**${isRateLimit ? 'Rate limit / quota reached' : 'Execution error'} (${agentId}):** ${errMsg}`,
+              content: `**${isRateLimit ? 'Usage / rate limit reached' : 'Execution error'} (${agentId}):** ${errMsg}`,
               metadata: {
                 error: true,
                 isRateLimit,
+                usageLimit: savedLimit,
+                activityTrace,
                 failedAgent: agentId,
                 failedPrompt: stepPrompt,
                 failoverCandidates,
@@ -1095,6 +1209,7 @@ export function createRelayServer({
               agent: agentId,
               error: errMsg,
               isRateLimit,
+              usageLimit: savedLimit,
               failoverCandidates,
               turn: errorTurn,
             });
