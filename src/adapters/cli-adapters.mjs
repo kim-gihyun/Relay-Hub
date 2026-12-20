@@ -23,9 +23,22 @@ function ensureRelayMcpConfigFile() {
   return cfgPath;
 }
 
-function spawnJsonlCli(command, args, { cwd, stdinText, onLine, onPlainChunk, signal, stripEnvKeys = [] }) {
+function cleanCliStderr(stderr) {
+  return String(stderr || '')
+    .split(/\r?\n/)
+    .filter(
+      (l) =>
+        !/Warning:\s*(?:Basic terminal detected|256-color support)/i.test(l) &&
+        !/Ripgrep is not available/i.test(l) &&
+        !/Loaded cached credentials/i.test(l)
+    )
+    .join('\n')
+    .trim();
+}
+
+function spawnJsonlCli(command, args, { cwd, stdinText, onLine, onPlainChunk, signal, stripEnvKeys = [], extraEnv = {} }) {
   return new Promise((resolve, reject) => {
-    const childEnv = { ...process.env };
+    const childEnv = { ...process.env, ...extraEnv };
     for (const k of stripEnvKeys) delete childEnv[k];
     const target = resolveDirectCliSpawn(command, args);
     const child = spawn(target.exe, target.args, {
@@ -91,7 +104,8 @@ function spawnJsonlCli(command, args, { cwd, stdinText, onLine, onPlainChunk, si
       signal?.removeEventListener('abort', onAbort);
       if (lineBuffer.trim()) processLine(lineBuffer);
       if (code !== 0 && !rawStdout.trim()) {
-        const errMsg = `${command} exited with code ${code}: ${stderr.trim().slice(0, 420)}`;
+        const cleaned = cleanCliStderr(stderr) || stderr.trim();
+        const errMsg = `${command} exited with code ${code}: ${cleaned.slice(-520)}`;
         logEvent('error', `cli:${command}`, errMsg);
         return reject(new Error(errMsg));
       }
@@ -408,14 +422,14 @@ export async function runGeminiCli({
     'orchestrator-carbon': 'gemini-4-carbon',
   };
   const resolvedCliModel = orchMap[model] || model;
-  const args = ['-o', 'stream-json'];
+  const args = ['-o', 'stream-json', '--skip-trust'];
   if (resolvedCliModel && resolvedCliModel !== 'auto' && resolvedCliModel !== 'default') {
     args.push('--model', resolvedCliModel);
   }
 
   const perm = options.permissionMode || 'default';
   if (perm === 'bypass') {
-    args.push('--yolo', '--skip-trust');
+    args.push('--yolo');
   } else if (perm === 'auto') {
     args.push('--approval-mode', 'auto_edit');
   } else if (perm === 'plan') {
@@ -438,33 +452,44 @@ export async function runGeminiCli({
     ? ['GEMINI_API_KEY', 'GOOGLE_API_KEY']
     : [];
 
-  await spawnJsonlCli(cliCommand, args, {
-    cwd: workspacePath,
-    stdinText: depthHint + prompt,
-    signal,
-    stripEnvKeys: gemStrip,
-    onLine: (line) => {
-      let ev;
-      try {
-        ev = JSON.parse(line);
-      } catch {
-        plainFallback += `${line}\n`;
-        return;
-      }
+  try {
+    await spawnJsonlCli(cliCommand, args, {
+      cwd: workspacePath,
+      stdinText: depthHint + prompt,
+      signal,
+      stripEnvKeys: gemStrip,
+      extraEnv: { GEMINI_CLI_TRUST_WORKSPACE: 'true' },
+      onLine: (line) => {
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch {
+          plainFallback += `${line}\n`;
+          return;
+        }
 
-      if (ev.type === 'tool_use' || ev.type === 'tool_call') {
-        onActivity?.(`Using ${ev.tool_name || ev.name || 'tool'}…`);
-      } else if (ev.type === 'message' && ev.role === 'assistant' && typeof ev.content === 'string') {
-        streamedText += ev.content;
-        onChunk?.(ev.content);
-      } else if (typeof ev.delta === 'string') {
-        streamedText += ev.delta;
-        onChunk?.(ev.delta);
-      } else if (ev.type === 'result' && typeof ev.response === 'string') {
-        resultFallback = ev.response;
-      }
-    },
-  });
+        if (ev.type === 'tool_use' || ev.type === 'tool_call') {
+          onActivity?.(`Using ${ev.tool_name || ev.name || 'tool'}…`);
+        } else if (ev.type === 'message' && ev.role === 'assistant' && typeof ev.content === 'string') {
+          streamedText += ev.content;
+          onChunk?.(ev.content);
+        } else if (typeof ev.delta === 'string') {
+          streamedText += ev.delta;
+          onChunk?.(ev.delta);
+        } else if (ev.type === 'result' && typeof ev.response === 'string') {
+          resultFallback = ev.response;
+        }
+      },
+    });
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (/no longer supported for Gemini Code Assist for individuals/i.test(msg)) {
+      throw new Error(
+        'Google deprecated Gemini CLI personal OAuth without a GCP project. Click Connect → Gemini → Open Web (free/paid gemini.google.com tab) or paste a free Google AI Studio API key.'
+      );
+    }
+    throw err;
+  }
 
   let finalText = streamedText;
   if (!finalText && resultFallback) {

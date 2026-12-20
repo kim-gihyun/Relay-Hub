@@ -12,6 +12,12 @@ export function resolveAgentMode(agentCfg, agentId = null) {
     return agentCfg.mode;
   }
   const cli = detectCli(agentCfg.cliCommand);
+  if (agentId === 'gemini') {
+    if (agentCfg.apiKey) return 'api';
+    if (isWebBridgeReadyForAgent('gemini')) return 'web';
+    if (cli.available) return 'cli';
+    return 'sim';
+  }
   if (cli.available) return 'cli';
   if (agentCfg.apiKey) return 'api';
   if (agentId && isWebBridgeReadyForAgent(agentId)) return 'web';
@@ -148,7 +154,17 @@ export async function executeAgentTurn({
   };
 
   if (mode === 'cli') {
-    return runCli();
+    try {
+      return await runCli();
+    } catch (cliErr) {
+      if (agentId === 'gemini' && isWebBridgeReadyForAgent('gemini')) {
+        onActivity?.('Switching to live Gemini Web tab…');
+        const webRes = await enqueueWebJob({ agentId: 'gemini', prompt: compiledPrompt, signal, onActivity });
+        if (webRes.text) onChunk?.(webRes.text);
+        return finalize(webRes);
+      }
+      throw cliErr;
+    }
   }
 
   if (mode === 'api') {

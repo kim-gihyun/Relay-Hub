@@ -41,22 +41,51 @@ export function resolveDirectCliSpawn(command, args = []) {
   return { exe: 'cmd.exe', args: ['/d', '/s', '/c', command, ...args] };
 }
 
-function openUrlFast(url) {
-  if (!url || !/^https:\/\//i.test(url)) return;
+function findRelayLauncherExe() {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const candidates = [
+    path.join(localAppData, 'RelayHub', 'RelayHub.exe'),
+    path.join(ROOT_DIR, 'dist', 'RelayHub.exe'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+export function openUrlInForeground(url) {
+  if (!url || !/^https:\/\//i.test(url)) return { ok: false, error: 'Only https:// URLs are allowed' };
   try {
     if (os.platform() === 'win32') {
+      const exe = findRelayLauncherExe();
+      if (exe) {
+        spawn(exe, ['--open-url', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+        return { ok: true, method: 'win32-foreground' };
+      }
       spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
       }).unref();
+      return { ok: true, method: 'rundll32' };
     } else if (os.platform() === 'darwin') {
       spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
     } else {
       spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
     }
-  } catch {
-    // ignore
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+function focusBrowserForeground() {
+  if (os.platform() !== 'win32') return;
+  const exe = findRelayLauncherExe();
+  if (exe) {
+    try {
+      spawn(exe, ['--focus-browser'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } catch {}
   }
 }
 
@@ -287,7 +316,8 @@ export async function launchCliSignIn(agentId) {
   delete cleanEnv.GOOGLE_API_KEY;
   claudeAuthCache = { at: 0, result: null };
 
-  // Claude & Codex: launch native binary directly (zero cmd.exe overhead!) and return captured OAuth URL fast
+  // Claude & Codex: launch native binary directly with BROWSER=none so we capture the exact OAuth URL
+  // and pop the user's default browser ONCE, IMMEDIATELY, and IN FRONT OF EVERYTHING via Win32 foreground!
   if (agentId === 'claude' || agentId === 'codex') {
     const prev = activeAuthProcesses.get(agentId);
     if (prev?.child) {
@@ -299,7 +329,7 @@ export async function launchCliSignIn(agentId) {
     const cliArgs = agentId === 'claude' ? ['auth', 'login', '--claudeai'] : ['login'];
     const target = resolveDirectCliSpawn(agentId, cliArgs);
     const child = spawn(target.exe, target.args, {
-      env: cleanEnv,
+      env: { ...cleanEnv, BROWSER: 'none' },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -317,6 +347,7 @@ export async function launchCliSignIn(agentId) {
       const m = str.match(/https:\/\/[^\s"'<>]+/i);
       if (m && !entry.authUrl) {
         entry.authUrl = m[0];
+        openUrlInForeground(m[0]);
         resolveUrl(m[0]);
       }
     };
@@ -339,10 +370,9 @@ export async function launchCliSignIn(agentId) {
       }
     });
 
-    // Wait briefly (up to 1.4s) to grab the live OAuth URL so UI can also offer an instant 1-click link
     const authUrl = await Promise.race([
       urlPromise,
-      new Promise((r) => setTimeout(() => r(entry.authUrl), 1400)),
+      new Promise((r) => setTimeout(() => r(entry.authUrl), 2800)),
     ]);
 
     return {
@@ -355,21 +385,39 @@ export async function launchCliSignIn(agentId) {
     };
   }
 
-  // Gemini: spawn node gemini.js directly, immediately answer `Y`, and open Google OAuth via fast rundll32!
+  // Gemini: remove any stale cached OAuth token first so Switch Account always triggers fresh Google login,
+  // spawn gemini directly, auto-confirm `Y` immediately, and pull the browser IN FRONT OF EVERYTHING!
   if (agentId === 'gemini') {
     ensureGeminiGoogleOAuthSetting();
-    const target = resolveDirectCliSpawn('gemini', ['-p', 'ping']);
+    const gDir = path.join(os.homedir(), '.gemini');
+    for (const f of ['oauth_creds.json', 'google_accounts.json']) {
+      try {
+        const fp = path.join(gDir, f);
+        if (fs.existsSync(fp)) fs.unlinkSync(fp);
+      } catch {}
+    }
+
+    const prev = activeAuthProcesses.get('gemini');
+    if (prev?.child) {
+      try {
+        prev.child.kill();
+      } catch {}
+    }
+
+    const target = resolveDirectCliSpawn('gemini', ['-p', 'ping', '--skip-trust']);
     const child = spawn(target.exe, target.args, {
-      env: cleanEnv,
+      env: { ...cleanEnv, GEMINI_CLI_TRUST_WORKSPACE: 'true' },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    activeAuthProcesses.set('gemini', { child, startedAt: Date.now(), authUrl: null });
 
     let confirmed = false;
+    let focused = false;
     let capturedUrl = null;
-    let resolveUrl;
-    const urlPromise = new Promise((r) => {
-      resolveUrl = r;
+    let resolveReady;
+    const readyPromise = new Promise((r) => {
+      resolveReady = r;
     });
 
     const confirmOnce = () => {
@@ -379,27 +427,32 @@ export async function launchCliSignIn(agentId) {
         child.stdin.write('Y\n');
         child.stdin.end();
       } catch {}
+      // Pull browser to front right after Gemini opens Google Sign-In
+      setTimeout(() => {
+        if (!focused) {
+          focused = true;
+          focusBrowserForeground();
+        }
+        resolveReady(capturedUrl);
+      }, 350);
     };
 
     const inspectChunk = (buf) => {
       const str = buf.toString('utf8');
-      if (/Do you want to continue|\[Y\/n\]/i.test(str)) {
+      if (/Do you want to continue|\[Y\/n\]|Opening authentication page/i.test(str)) {
         confirmOnce();
       }
       const urlMatch = str.match(/https:\/\/accounts\.google\.com\/[^\s"'<>]+/i);
       if (urlMatch && !capturedUrl) {
         capturedUrl = urlMatch[0];
-        openUrlFast(capturedUrl);
-        resolveUrl(capturedUrl);
+        focused = true;
+        openUrlInForeground(capturedUrl);
+        resolveReady(capturedUrl);
       }
     };
 
     child.stdout?.on('data', inspectChunk);
     child.stderr?.on('data', inspectChunk);
-
-    // Send Y immediately after 250ms instead of waiting 1.8s so browser launches right away
-    const fastConfirm = setTimeout(confirmOnce, 250);
-    fastConfirm.unref?.();
 
     const maxWait = setTimeout(() => {
       try {
@@ -409,14 +462,16 @@ export async function launchCliSignIn(agentId) {
     maxWait.unref?.();
 
     child.on('close', () => {
-      clearTimeout(fastConfirm);
       clearTimeout(maxWait);
-      resolveUrl(capturedUrl);
+      resolveReady(capturedUrl);
+      if (activeAuthProcesses.get('gemini')?.child === child) {
+        activeAuthProcesses.delete('gemini');
+      }
     });
 
     const authUrl = await Promise.race([
-      urlPromise,
-      new Promise((r) => setTimeout(() => r(capturedUrl), 1400)),
+      readyPromise,
+      new Promise((r) => setTimeout(() => r(capturedUrl), 6000)),
     ]);
 
     return {
@@ -429,6 +484,33 @@ export async function launchCliSignIn(agentId) {
   }
 
   throw new Error(`Unknown agent: ${agentId}`);
+}
+
+export function updateAllClis() {
+  const pkgs = Object.values(CLI_PACKAGES);
+  return new Promise((resolve, reject) => {
+    const isWin = os.platform() === 'win32';
+    const child = isWin
+      ? spawn('cmd.exe', ['/d', '/s', '/c', 'npm', 'install', '-g', ...pkgs.map((p) => `${p}@latest`)], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        })
+      : spawn('npm', ['install', '-g', ...pkgs.map((p) => `${p}@latest`)], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (c) => (out += c.toString('utf8')));
+    child.stderr.on('data', (c) => (err += c.toString('utf8')));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      clearCliCache();
+      if (code !== 0) {
+        return reject(new Error(`CLI update failed (exit ${code}): ${(err || out).slice(-320)}`));
+      }
+      resolve({ ok: true, updated: pkgs });
+    });
+  });
 }
 
 export async function submitCliAuthCode(agentId, code) {

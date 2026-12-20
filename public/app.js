@@ -159,6 +159,7 @@ const el = {
   connectAgentsList: document.getElementById('connect-agents-list'),
   connectMcpGrid: document.getElementById('connect-mcp-grid'),
   btnConnectSyncMcp: document.getElementById('btn-connect-sync-mcp'),
+  btnConnectUpdateClis: document.getElementById('btn-connect-update-clis'),
   btnConnectRefresh: document.getElementById('btn-connect-refresh'),
   btnCloseConnect: document.getElementById('btn-close-connect'),
   btnDoneConnect: document.getElementById('btn-done-connect'),
@@ -1761,14 +1762,15 @@ async function renderConnectModal() {
             </div>
             <div class="connect-card-row">
               ${cliAction}
-              <a class="btn-subtle" href="${webUrls[a.id]}" target="_blank" rel="noopener" style="text-decoration:none">Open Web</a>
+              <button type="button" class="btn-subtle" data-open-url="${webUrls[a.id]}">Open Web</button>
+              ${a.id === 'gemini' ? '<button type="button" class="btn-subtle" data-open-url="https://aistudio.google.com/apikey">Free API Key</button>' : ''}
               <input class="connect-key-input" type="password" data-quick-key="${a.id}" placeholder="${a.hasApiKey ? 'API key saved (replace...)' : 'Or paste API key...'}" />
               <button type="button" class="btn-subtle" data-save-test="${a.id}">Test</button>
             </div>
             <div class="connect-card-row hidden" data-auth-code-row="${a.id}">
               <input class="connect-key-input" type="text" data-auth-code-input="${a.id}" placeholder="If browser gave a code, paste it here..." autocomplete="off" />
               <button type="button" class="btn-primary" data-submit-auth-code="${a.id}">Complete Sign-In</button>
-              <a class="btn-subtle hidden" data-auth-url-link="${a.id}" href="#" target="_blank" rel="noopener" style="text-decoration:none">Open Link</a>
+              <button type="button" class="btn-subtle hidden" data-auth-url-link="${a.id}" data-open-url="">Open Link</button>
             </div>
           </div>
         `;
@@ -1898,6 +1900,22 @@ el.btnConnectRefresh?.addEventListener('click', async () => {
   await refreshAll();
 });
 
+el.btnConnectUpdateClis?.addEventListener('click', async () => {
+  el.btnConnectUpdateClis.disabled = true;
+  el.btnConnectUpdateClis.textContent = 'Updating...';
+  try {
+    await api('/api/onboarding/update-clis', { method: 'POST' });
+    showToast('Updated Claude, Codex & Gemini CLIs to latest');
+    await renderConnectModal();
+    await refreshAll();
+  } catch (err) {
+    showToast(`CLI update failed: ${err.message}`);
+  } finally {
+    el.btnConnectUpdateClis.disabled = false;
+    el.btnConnectUpdateClis.textContent = 'Update CLIs';
+  }
+});
+
 const runSyncMcp = async () => {
   try {
     const res = await api('/api/onboarding/sync-mcp', { method: 'POST' });
@@ -1912,6 +1930,17 @@ el.btnConnectSyncMcp?.addEventListener('click', runSyncMcp);
 el.btnSyncMcpInline?.addEventListener('click', runSyncMcp);
 
 el.connectAgentsList?.addEventListener('click', async (e) => {
+  const openUrlBtn = e.target.closest('[data-open-url]');
+  if (openUrlBtn) {
+    const targetUrl = openUrlBtn.dataset.openUrl;
+    if (targetUrl) {
+      api('/api/open-url', { method: 'POST', body: JSON.stringify({ url: targetUrl }) }).catch(() => {
+        window.open(targetUrl, '_blank', 'noopener');
+      });
+    }
+    return;
+  }
+
   const instBtn = e.target.closest('[data-install-cli]');
   if (instBtn) {
     const id = instBtn.dataset.installCli;
@@ -1945,7 +1974,7 @@ el.connectAgentsList?.addEventListener('click', async (e) => {
       if (res.authUrl) {
         const link = el.connectAgentsList.querySelector(`[data-auth-url-link="${id}"]`);
         if (link) {
-          link.href = res.authUrl;
+          link.dataset.openUrl = res.authUrl;
           link.classList.remove('hidden');
         }
       }

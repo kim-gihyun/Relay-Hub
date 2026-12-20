@@ -405,10 +405,18 @@ export function getAgentRuntimeStatus(cfg = loadConfig(), liveByAgent = liveMode
     const webBridgeConnected = isWebBridgeReadyForAgent(id);
     let resolvedMode = agent.mode;
     if (resolvedMode === 'auto') {
-      if (cli.available) resolvedMode = 'cli';
-      else if (hasApiKey) resolvedMode = 'api';
-      else if (webBridgeConnected) resolvedMode = 'web';
-      else resolvedMode = 'sim';
+      if (id === 'gemini') {
+        // For Gemini: prefer API key or live gemini.google.com Web Bridge before CLI (Google deprecated individual gemini-cli OAuth without GCP project)
+        if (hasApiKey) resolvedMode = 'api';
+        else if (webBridgeConnected) resolvedMode = 'web';
+        else if (cli.available) resolvedMode = 'cli';
+        else resolvedMode = 'sim';
+      } else {
+        if (cli.available) resolvedMode = 'cli';
+        else if (hasApiKey) resolvedMode = 'api';
+        else if (webBridgeConnected) resolvedMode = 'web';
+        else resolvedMode = 'sim';
+      }
     }
 
     const seen = new Set();

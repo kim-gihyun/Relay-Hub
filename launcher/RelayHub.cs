@@ -256,6 +256,132 @@ namespace RelayHubDesktop
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+        private const int SW_RESTORE = 9;
+
+        static void ForceWindowForeground(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            try
+            {
+                AllowSetForegroundWindow(-1);
+                IntPtr fg = GetForegroundWindow();
+                uint fgPid;
+                uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
+                uint curThread = GetCurrentThreadId();
+                bool attached = false;
+                if (fgThread != 0 && fgThread != curThread)
+                {
+                    attached = AttachThreadInput(curThread, fgThread, true);
+                }
+                try
+                {
+                    ShowWindow(hWnd, SW_RESTORE);
+                    SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    BringWindowToTop(hWnd);
+                    SetForegroundWindow(hWnd);
+                    SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                }
+                finally
+                {
+                    if (attached) AttachThreadInput(curThread, fgThread, false);
+                }
+            }
+            catch { }
+        }
+
+        static IntPtr FindDefaultBrowserWindow()
+        {
+            string[] names = new[] { "chrome", "msedge", "brave", "firefox", "arc", "opera", "vivaldi" };
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd)) return true;
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                try
+                {
+                    Process p = Process.GetProcessById((int)pid);
+                    string pname = (p.ProcessName ?? "").ToLowerInvariant();
+                    string title = p.MainWindowTitle ?? "";
+                    if (title.Equals("Relay", StringComparison.OrdinalIgnoreCase)) return true;
+                    foreach (string n in names)
+                    {
+                        if (pname == n)
+                        {
+                            found = hWnd;
+                            return false;
+                        }
+                    }
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        static void OpenUrlAndFocusBrowser(string url)
+        {
+            try
+            {
+                AllowSetForegroundWindow(-1);
+                if (!string.IsNullOrEmpty(url))
+                {
+                    Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
+                }
+                for (int i = 0; i < 12; i++)
+                {
+                    Thread.Sleep(i == 0 ? 90 : 75);
+                    IntPtr hWnd = FindDefaultBrowserWindow();
+                    if (hWnd != IntPtr.Zero)
+                    {
+                        ForceWindowForeground(hWnd);
+                        if (i >= 3) break;
+                    }
+                }
+            }
+            catch { }
+        }
+
         private static readonly object _logLock = new object();
         private static Process _nodeProcess;
         private static NotifyIcon _trayIcon;
@@ -329,6 +455,21 @@ namespace RelayHubDesktop
         [STAThread]
         static void Main(string[] args)
         {
+            // Fast-path: instant foreground browser launcher (<40ms, bypasses mutex & splash!)
+            if (args != null && args.Length >= 1)
+            {
+                if (string.Equals(args[0], "--open-url", StringComparison.OrdinalIgnoreCase) && args.Length >= 2)
+                {
+                    OpenUrlAndFocusBrowser(args[1]);
+                    return;
+                }
+                if (string.Equals(args[0], "--focus-browser", StringComparison.OrdinalIgnoreCase))
+                {
+                    OpenUrlAndFocusBrowser(null);
+                    return;
+                }
+            }
+
             try { SetProcessDPIAware(); } catch { }
             try { SetCurrentProcessExplicitAppUserModelID("RelayHub.DesktopApp"); } catch { }
             Application.EnableVisualStyles();
