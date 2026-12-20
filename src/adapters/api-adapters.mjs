@@ -245,16 +245,31 @@ export async function runGeminiApi({
       ? { thinkingLevel: levelMap[thinking] || 'HIGH' }
       : { thinkingBudget: GEMINI_BUDGETS[thinking] || 16384 };
 
-    res = await fetch(url, {
-      method: 'POST',
-      signal,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts: userParts }],
-        generationConfig: { thinkingConfig },
-      }),
-    });
+    const callGemini = (withThinking) =>
+      fetch(url, {
+        method: 'POST',
+        signal,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: userParts }],
+          ...(withThinking ? { generationConfig: { thinkingConfig } } : {}),
+        }),
+      });
+
+    res = await callGemini(true);
+    if (!res.ok && res.status === 400) {
+      const err400 = await res.text().catch(() => '');
+      if (/thinking/i.test(err400)) {
+        res = await callGemini(false);
+      } else {
+        lastErrBody = err400;
+        if (!/NOT_FOUND|not found|is not supported/i.test(lastErrBody)) {
+          throw new Error(`Gemini API HTTP 400: ${lastErrBody.slice(0, 300)}`);
+        }
+        continue;
+      }
+    }
     if (res.ok) break;
     lastErrBody = await res.text().catch(() => '');
     // Only fall back when the selected model ID is not available on this API key (404 / NOT_FOUND)
@@ -268,8 +283,13 @@ export async function runGeminiApi({
   }
 
   let fullText = '';
+  let finishReason = '';
+  let blockReason = '';
   await consumeSseStream(res, (ev) => {
-    const parts = ev.candidates?.[0]?.content?.parts || [];
+    if (ev.promptFeedback?.blockReason) blockReason = ev.promptFeedback.blockReason;
+    const cand = ev.candidates?.[0];
+    if (cand?.finishReason) finishReason = cand.finishReason;
+    const parts = cand?.content?.parts || [];
     for (const p of parts) {
       if (p.text && !p.thought) {
         fullText += p.text;
@@ -277,5 +297,10 @@ export async function runGeminiApi({
       }
     }
   });
+  if (!fullText.trim()) {
+    throw new Error(
+      `Gemini API (${activeModel}) returned no text${blockReason ? ` (blocked: ${blockReason})` : finishReason ? ` (finishReason: ${finishReason})` : ''}.`
+    );
+  }
   return { text: fullText, mode: 'api', model: `${activeModel} · ${thinking}` };
 }

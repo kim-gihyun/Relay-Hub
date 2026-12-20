@@ -1994,9 +1994,16 @@ async function renderConnectModal() {
                 : a.cliAvailable
                   ? 'Ready to Sign In'
                   : 'Not Installed';
-        const cliAction = !a.cliAvailable
-          ? `<button type="button" class="btn-subtle" data-install-cli="${a.id}">Install CLI</button>`
-          : `<button type="button" class="btn-subtle" data-login-cli="${a.id}">${a.cliSignedIn ? 'Switch Account' : signInLabels[a.id] || 'Sign In'}</button>`;
+        const cliAction =
+          a.id === 'gemini' && !a.hasGcpProject
+            ? ''
+            : !a.cliAvailable
+              ? `<button type="button" class="btn-subtle" data-install-cli="${a.id}">Install CLI</button>`
+              : `<button type="button" class="btn-subtle" data-login-cli="${a.id}">${a.cliSignedIn ? 'Switch Account' : signInLabels[a.id] || 'Sign In'}</button>`;
+        const geminiHint =
+          a.id === 'gemini' && !a.ready
+            ? `<div class="connect-hint">Click <strong>Get Free API Key</strong> → paste key → <strong>Save &amp; Test</strong> (or load the Relay browser extension &amp; open gemini.google.com).</div>`
+            : '';
         return `
           <div class="connect-card">
             <div class="connect-card-head">
@@ -2008,11 +2015,12 @@ async function renderConnectModal() {
             </div>
             <div class="connect-card-row">
               ${cliAction}
+              ${a.id === 'gemini' ? '<button type="button" class="btn-subtle" data-open-url="https://aistudio.google.com/apikey">Get Free API Key</button>' : ''}
               <button type="button" class="btn-subtle" data-open-url="${webUrls[a.id]}">Open Web</button>
-              ${a.id === 'gemini' ? '<button type="button" class="btn-subtle" data-open-url="https://aistudio.google.com/apikey">Free API Key</button>' : ''}
-              <input class="connect-key-input" type="password" data-quick-key="${a.id}" placeholder="${a.hasApiKey ? 'API key saved (replace...)' : 'Or paste API key...'}" />
-              <button type="button" class="btn-subtle" data-save-test="${a.id}">Test</button>
+              <input class="connect-key-input" type="password" data-quick-key="${a.id}" placeholder="${a.hasApiKey ? 'API key saved (replace...)' : a.id === 'gemini' ? 'Paste Google AI Studio key...' : 'Or paste API key...'}" />
+              <button type="button" class="btn-subtle" data-save-test="${a.id}">${a.id === 'gemini' ? 'Save & Test' : 'Test'}</button>
             </div>
+            ${geminiHint}
             <div class="connect-card-row hidden" data-auth-code-row="${a.id}">
               <input class="connect-key-input" type="text" data-auth-code-input="${a.id}" placeholder="If browser gave a code, paste it here..." autocomplete="off" />
               <button type="button" class="btn-primary" data-submit-auth-code="${a.id}">Complete Sign-In</button>
@@ -2308,8 +2316,18 @@ el.connectAgentsList?.addEventListener('click', async (e) => {
       showToast(`Test failed: ${err.message}`);
     } finally {
       testBtn.disabled = false;
-      testBtn.textContent = 'Test';
+      testBtn.textContent = id === 'gemini' ? 'Save & Test' : 'Test';
     }
+  }
+});
+
+el.connectAgentsList?.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  const keyInput = e.target.closest('[data-quick-key]');
+  if (keyInput) {
+    e.preventDefault();
+    const id = keyInput.dataset.quickKey;
+    el.connectAgentsList.querySelector(`[data-save-test="${id}"]`)?.click();
   }
 });
 

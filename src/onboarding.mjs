@@ -230,6 +230,7 @@ export function getOnboardingStatus() {
   clearCliCache();
   const cfg = loadConfig();
   const runtime = getAgentRuntimeStatus(cfg);
+  const hasGcpProject = Boolean(process.env.GOOGLE_CLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT_ID);
   const agents = AGENT_IDS.map((id) => {
     const rt = runtime[id];
     const auth = checkCliAuthHints(id);
@@ -242,6 +243,7 @@ export function getOnboardingStatus() {
       cliPackage: CLI_PACKAGES[id],
       cliSignedIn: auth.signedIn,
       webBridgeConnected: Boolean(rt.webBridgeConnected),
+      hasGcpProject: id === 'gemini' ? hasGcpProject : false,
       authSource: auth.source,
       hasApiKey: rt.hasApiKey,
       resolvedMode: rt.resolvedMode,

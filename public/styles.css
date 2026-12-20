@@ -2011,6 +2011,12 @@ select,
   font-family: var(--font-mono);
 }
 
+.connect-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
 .connect-mcp-box {
   background: var(--surface-muted);
   border: 1px solid var(--line);

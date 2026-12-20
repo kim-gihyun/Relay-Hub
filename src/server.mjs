@@ -1078,8 +1078,8 @@ export function createRelayServer({
               removeAgentWorktree(freshMission.workspace_path, tempWorktree);
             }
 
-            // Detect usage/rate limits even when CLI exited 0 with partial text!
-            const usageLimit = result.usageLimit || detectUsageLimit(result.text?.slice(-400));
+            // Detect usage/rate limits even when CLI exited 0 with a standalone/trailing cap notice (strict mode avoids false positives on normal prose)
+            const usageLimit = result.usageLimit || detectUsageLimit(result.text, { strict: true });
             let savedLimit = null;
             if (usageLimit) {
               savedLimit = recordUsageLimit(agentId, usageLimit);

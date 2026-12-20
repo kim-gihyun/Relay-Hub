@@ -461,7 +461,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     });
     assert.equal(localStatus.status, 200);
     const localStatusJson = await localStatus.json();
-    assert.equal(localStatusJson.version, '0.7.2');
+    assert.equal(localStatusJson.version, '0.7.3');
 
     // Web Bridge endpoint still allows ChatGPT/Claude/Gemini web origins
     const bridgeOk = await fetch(`${started.url}/api/bridge/status`, {
@@ -473,7 +473,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     const diagRes = await fetch(`${started.url}/api/diagnostics`);
     assert.equal(diagRes.status, 200);
     const diag = await diagRes.json();
-    assert.equal(diag.version, '0.7.2');
+    assert.equal(diag.version, '0.7.3');
     assert.equal(diag.agents.length, 3);
     assert.ok(Array.isArray(diag.mcpApps));
 
@@ -859,5 +859,20 @@ test('v0.7.2: Markdown inline code/tables/links, sensible workspace fallback, ca
   } finally {
     cleanup();
   }
+
+  // 5. v0.7.3: Strict usage-limit detection MUST NOT false-positive on normal prose mentioning rate/usage limits
+  const auditProse =
+    'The audit of all 8 areas is finished and the full report is at report.md.\n' +
+    'Finding #12: Handle rate_limit_error and usage limit reached messages gracefully across adapters.\n' +
+    'I changed nothing in the project and ran no tests.';
+  assert.equal(
+    detectUsageLimit(auditProse, { strict: true }),
+    null,
+    'Normal assistant prose mentioning rate limits must not trigger false-positive LIMIT'
+  );
+  const realTrailingCap = "Working on it...\n\nYou've hit your limit · resets 5pm";
+  const strictHit = detectUsageLimit(realTrailingCap, { strict: true });
+  assert.ok(strictHit?.limited, 'Genuine trailing Claude limit cap must still be detected in strict mode');
+  assert.ok(/resets 5pm/i.test(strictHit.resetText));
 });
 

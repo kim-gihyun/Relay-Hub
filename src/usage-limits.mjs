@@ -71,10 +71,41 @@ function parseResetHint(text) {
 
 /**
  * Detects Claude, OpenAI/Codex, and Gemini usage / rate / quota limits from error text OR CLI result payloads.
+ * When `strict` is true (used for exit-0 assistant responses), only matches genuine standalone/trailing cap
+ * notices so normal prose mentioning "rate limit" or "usage limit" never triggers a false positive.
  */
-export function detectUsageLimit(text) {
+export function detectUsageLimit(text, { strict = false } = {}) {
   const raw = String(text || '').trim();
   if (!raw) return null;
+
+  if (strict) {
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const tailLine = lines[lines.length - 1] || '';
+    const strictPatterns = [
+      /^you(?:'ve| have)\s+(?:hit|reached)\s+(?:your\s+)?(?:usage\s+|session\s+|weekly\s+|5-hour\s+)?limit\b/i,
+      /^limit\s+reached\s*[·•-]\s*resets?/i,
+      /^(?:usage|session|weekly|5-hour)\s+limit\s+(?:reached|exceeded)\b/i,
+      /^(?:api\s+)?error:\s*(?:429|rate_limit_error|insufficient_quota|overloaded_error|resource\s+has\s+been\s+exhausted)/i,
+      /^out\s+of\s+(?:extra\s+)?(?:usage|credits|quota)\b/i,
+    ];
+    const matchedLine = strictPatterns.some((re) => re.test(tailLine))
+      ? tailLine
+      : raw.length <= 300 && strictPatterns.some((re) => re.test(raw))
+        ? raw
+        : null;
+    if (!matchedLine) return null;
+    const { resetText, resetAt } = parseResetHint(matchedLine);
+    return {
+      limited: true,
+      reason: matchedLine.replace(/\s+/g, ' ').trim().slice(0, 240),
+      resetText: resetText || 'Limit reached',
+      resetAt,
+      detectedAt: new Date().toISOString(),
+    };
+  }
 
   const patterns = [
     /you(?:'ve| have)\s+(?:hit|reached)\s+(?:your\s+)?(?:usage\s+|session\s+|weekly\s+|5-hour\s+)?limit/i,
