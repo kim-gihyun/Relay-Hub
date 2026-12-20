@@ -1765,6 +1765,10 @@ async function renderConnectModal() {
               <input class="connect-key-input" type="password" data-quick-key="${a.id}" placeholder="${a.hasApiKey ? 'API key saved (replace...)' : 'Or paste API key...'}" />
               <button type="button" class="btn-subtle" data-save-test="${a.id}">Test</button>
             </div>
+            <div class="connect-card-row hidden" data-auth-code-row="${a.id}">
+              <input class="connect-key-input" type="text" data-auth-code-input="${a.id}" placeholder="If browser gave a code, paste it here..." autocomplete="off" />
+              <button type="button" class="btn-primary" data-submit-auth-code="${a.id}">Complete Sign-In</button>
+            </div>
           </div>
         `;
       })
@@ -1933,7 +1937,15 @@ el.connectAgentsList?.addEventListener('click', async (e) => {
     loginBtn.textContent = 'Opening browser...';
     try {
       const res = await api('/api/onboarding/login-cli', { method: 'POST', body: JSON.stringify({ agentId: id }) });
-      showToast(`Complete ${res.provider || id} sign-in in your browser — Relay will update automatically`);
+      if (res.needsCodeOption) {
+        const codeRow = el.connectAgentsList.querySelector(`[data-auth-code-row="${id}"]`);
+        codeRow?.classList.remove('hidden');
+      }
+      showToast(
+        res.needsCodeOption
+          ? `Browser opened — sign in to ${res.provider}, and paste the code below if shown`
+          : `Complete ${res.provider || id} sign-in in your browser — Relay will update automatically`
+      );
       // Auto-poll onboarding status so the badge flips to Signed In as soon as browser OAuth finishes
       let ticks = 0;
       const poll = setInterval(async () => {
@@ -1960,6 +1972,35 @@ el.connectAgentsList?.addEventListener('click', async (e) => {
         loginBtn.disabled = false;
         loginBtn.textContent = origText;
       }, 2000);
+    }
+    return;
+  }
+
+  const submitCodeBtn = e.target.closest('[data-submit-auth-code]');
+  if (submitCodeBtn) {
+    const id = submitCodeBtn.dataset.submitAuthCode;
+    const input = el.connectAgentsList.querySelector(`[data-auth-code-input="${id}"]`);
+    const code = input?.value.trim();
+    if (!code) return showToast('Paste the sign-in code from your browser first');
+    submitCodeBtn.disabled = true;
+    submitCodeBtn.textContent = 'Verifying...';
+    try {
+      const res = await api('/api/onboarding/submit-code', {
+        method: 'POST',
+        body: JSON.stringify({ agentId: id, code }),
+      });
+      if (res.signedIn) {
+        showToast(`${AGENT_META[id].short} signed in!`);
+        await renderConnectModal();
+        await refreshAll();
+      } else {
+        showToast('Code submitted — click Refresh if status has not updated yet');
+      }
+    } catch (err) {
+      showToast(`Sign-in failed: ${err.message}`);
+    } finally {
+      submitCodeBtn.disabled = false;
+      submitCodeBtn.textContent = 'Complete Sign-In';
     }
     return;
   }

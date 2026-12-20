@@ -18,37 +18,47 @@ const CLI_PACKAGES = {
   gemini: '@google/gemini-cli',
 };
 
+const activeAuthProcesses = new Map(); // agentId -> { child, startedAt, authUrl }
+
+function checkClaudeCliAuthReal() {
+  const isWin = os.platform() === 'win32';
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.ANTHROPIC_API_KEY;
+  try {
+    const out = execFileSync(
+      isWin ? 'cmd.exe' : 'claude',
+      isWin ? ['/d', '/s', '/c', 'claude', 'auth', 'status'] : ['auth', 'status'],
+      { encoding: 'utf8', env: cleanEnv, stdio: ['ignore', 'pipe', 'pipe'], timeout: 4500 }
+    );
+    const parsed = JSON.parse(out.trim());
+    if (parsed?.loggedIn) {
+      return {
+        signedIn: true,
+        source: parsed.subscriptionType ? `Claude ${parsed.subscriptionType}` : 'Claude subscription',
+      };
+    }
+    return { signedIn: false, source: null };
+  } catch (err) {
+    // `claude auth status` exits code 1 with JSON `{ loggedIn: false }` when logged out
+    try {
+      const parsed = JSON.parse(String(err.stdout || '').trim());
+      if (parsed?.loggedIn) {
+        return {
+          signedIn: true,
+          source: parsed.subscriptionType ? `Claude ${parsed.subscriptionType}` : 'Claude subscription',
+        };
+      }
+      return { signedIn: false, source: null };
+    } catch {
+      return { signedIn: false, source: null };
+    }
+  }
+}
+
 function checkCliAuthHints(agentId) {
   const home = os.homedir();
   if (agentId === 'claude') {
-    const p1 = path.join(home, '.claude', '.credentials.json');
-    const p2 = path.join(home, '.claude.json');
-    if (fs.existsSync(p1)) {
-      try {
-        const j = JSON.parse(fs.readFileSync(p1, 'utf8'));
-        const oauth = j.claudeAiOauth;
-        if (oauth?.accessToken) {
-          const expired = oauth.expiresAt && Number(oauth.expiresAt) < Date.now() - 60000;
-          if (!expired || oauth.refreshToken) {
-            return {
-              signedIn: true,
-              source: oauth.subscriptionType ? `Claude ${oauth.subscriptionType}` : 'Claude subscription',
-            };
-          }
-        }
-      } catch {
-        // fall through
-      }
-    }
-    if (fs.existsSync(p2)) {
-      try {
-        const j = JSON.parse(fs.readFileSync(p2, 'utf8'));
-        if (j.oauthAccount?.emailAddress) return { signedIn: true, source: 'Claude CLI session' };
-      } catch {
-        // ignore
-      }
-    }
-    return { signedIn: false, source: null };
+    return checkClaudeCliAuthReal();
   }
   if (agentId === 'codex') {
     const p = path.join(home, '.codex', 'auth.json');
@@ -232,25 +242,60 @@ export function launchCliSignIn(agentId) {
   delete cleanEnv.GEMINI_API_KEY;
   delete cleanEnv.GOOGLE_API_KEY;
 
-  // Claude & Codex support true headless 1-click browser OAuth (no terminal window needed!)
+  // Claude & Codex support 1-click browser OAuth!
+  // For Claude, Anthropic's browser callback may show a pasteable code — we keep stdin open so the UI can submit it cleanly!
   if (agentId === 'claude' || agentId === 'codex') {
+    const prev = activeAuthProcesses.get(agentId);
+    if (prev?.child) {
+      try {
+        prev.child.kill();
+      } catch {}
+    }
+
     const cliArgs = agentId === 'claude' ? ['auth', 'login', '--claudeai'] : ['login'];
     const child = isWin
       ? spawn('cmd.exe', ['/d', '/s', '/c', agentId, ...cliArgs], {
           env: cleanEnv,
-          detached: true,
-          stdio: 'ignore',
+          stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
         })
       : spawn(agentId, cliArgs, {
           env: cleanEnv,
-          detached: true,
-          stdio: 'ignore',
+          stdio: ['pipe', 'pipe', 'pipe'],
         });
-    child.unref();
+
+    const entry = { child, startedAt: Date.now(), authUrl: null, needsCode: agentId === 'claude' };
+    activeAuthProcesses.set(agentId, entry);
+
+    const inspectOut = (buf) => {
+      const str = buf.toString('utf8');
+      const m = str.match(/https:\/\/[^\s"'<>]+/i);
+      if (m && !entry.authUrl) {
+        entry.authUrl = m[0];
+      }
+    };
+    child.stdout?.on('data', inspectOut);
+    child.stderr?.on('data', inspectOut);
+
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      activeAuthProcesses.delete(agentId);
+    }, 300000);
+    killTimer.unref?.();
+
+    child.on('close', () => {
+      clearTimeout(killTimer);
+      if (activeAuthProcesses.get(agentId) === entry) {
+        activeAuthProcesses.delete(agentId);
+      }
+    });
+
     return {
       launched: true,
       mode: 'browser-oauth',
+      needsCodeOption: agentId === 'claude',
       provider: agentId === 'claude' ? 'Claude' : 'ChatGPT / OpenAI',
       command: `${agentId} ${cliArgs.join(' ')}`,
     };
@@ -325,6 +370,34 @@ export function launchCliSignIn(agentId) {
   }
 
   throw new Error(`Unknown agent: ${agentId}`);
+}
+
+export async function submitCliAuthCode(agentId, code) {
+  const entry = activeAuthProcesses.get(agentId);
+  if (!entry?.child?.stdin?.writable) {
+    throw new Error('No active sign-in session. Click "Sign in with Claude" first.');
+  }
+  const cleanCode = String(code || '').trim();
+  if (!cleanCode) throw new Error('Paste the code from your browser first.');
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      const auth = checkCliAuthHints(agentId);
+      resolve({ ok: auth.signedIn, signedIn: auth.signedIn, source: auth.source });
+    };
+    entry.child.once('close', finish);
+    try {
+      entry.child.stdin.write(`${cleanCode}\n`);
+      entry.child.stdin.end();
+    } catch {
+      finish();
+    }
+    const timer = setTimeout(finish, 6000);
+    timer.unref?.();
+  });
 }
 
 export async function testAgentConnection(agentId) {

@@ -60,6 +60,7 @@ import {
   getOnboardingStatus,
   installAgentCli,
   launchCliSignIn,
+  submitCliAuthCode,
   syncAllMcpApps,
   testAgentConnection,
 } from './onboarding.mjs';
@@ -414,6 +415,12 @@ export function createRelayServer({
       if (pathname === '/api/onboarding/login-cli' && req.method === 'POST') {
         const body = await readJsonBody(req);
         return sendJson(res, 200, launchCliSignIn(body.agentId));
+      }
+
+      if (pathname === '/api/onboarding/submit-code' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = await submitCliAuthCode(body.agentId, body.code);
+        return sendJson(res, 200, result);
       }
 
       if (pathname === '/api/onboarding/test-agent' && req.method === 'POST') {
