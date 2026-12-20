@@ -23,11 +23,27 @@ function checkCliAuthHints(agentId) {
   if (agentId === 'claude') {
     const p1 = path.join(home, '.claude', '.credentials.json');
     const p2 = path.join(home, '.claude.json');
-    if (fs.existsSync(p1)) return { signedIn: true, source: 'Claude CLI credentials' };
+    if (fs.existsSync(p1)) {
+      try {
+        const j = JSON.parse(fs.readFileSync(p1, 'utf8'));
+        const oauth = j.claudeAiOauth;
+        if (oauth?.accessToken) {
+          const expired = oauth.expiresAt && Number(oauth.expiresAt) < Date.now() - 60000;
+          if (!expired || oauth.refreshToken) {
+            return {
+              signedIn: true,
+              source: oauth.subscriptionType ? `Claude ${oauth.subscriptionType}` : 'Claude subscription',
+            };
+          }
+        }
+      } catch {
+        // fall through
+      }
+    }
     if (fs.existsSync(p2)) {
       try {
         const j = JSON.parse(fs.readFileSync(p2, 'utf8'));
-        if (j.oauthAccount || j.userID) return { signedIn: true, source: 'Claude CLI session' };
+        if (j.oauthAccount?.emailAddress) return { signedIn: true, source: 'Claude CLI session' };
       } catch {
         // ignore
       }
@@ -132,7 +148,7 @@ export function getOnboardingStatus() {
   const agents = AGENT_IDS.map((id) => {
     const rt = runtime[id];
     const auth = checkCliAuthHints(id);
-    const ready = rt.hasApiKey || (rt.cliAvailable && auth.signedIn);
+    const ready = rt.hasApiKey || (rt.cliAvailable && auth.signedIn) || Boolean(rt.webBridgeConnected);
     return {
       id,
       label: rt.label,
@@ -140,6 +156,7 @@ export function getOnboardingStatus() {
       cliPath: rt.cliPath,
       cliPackage: CLI_PACKAGES[id],
       cliSignedIn: auth.signedIn,
+      webBridgeConnected: Boolean(rt.webBridgeConnected),
       authSource: auth.source,
       hasApiKey: rt.hasApiKey,
       resolvedMode: rt.resolvedMode,
@@ -183,25 +200,94 @@ export function installAgentCli(agentId) {
   });
 }
 
-export function launchCliSignIn(agentId) {
-  const commands = {
-    claude: 'claude auth login',
-    codex: 'codex login',
-    gemini: 'gemini',
-  };
-  const cmd = commands[agentId];
-  if (!cmd) throw new Error(`Unknown agent: ${agentId}`);
-  const isWin = os.platform() === 'win32';
-  if (isWin) {
-    spawn(
-      'cmd.exe',
-      ['/c', 'start', `"Relay Sign In — ${agentId}"`, 'powershell.exe', '-NoExit', '-Command', cmd],
-      { detached: true, stdio: 'ignore' }
-    ).unref();
-  } else {
-    spawn('sh', ['-c', cmd], { detached: true, stdio: 'ignore' }).unref();
+function ensureGeminiGoogleOAuthSetting() {
+  try {
+    const dir = path.join(os.homedir(), '.gemini');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'settings.json');
+    let parsed = {};
+    if (fs.existsSync(file)) {
+      try {
+        parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch {
+        parsed = {};
+      }
+    }
+    parsed.security = parsed.security || {};
+    parsed.security.auth = parsed.security.auth || {};
+    if (!parsed.security.auth.selectedType) {
+      parsed.security.auth.selectedType = 'oauth-personal';
+      fs.writeFileSync(file, JSON.stringify(parsed, null, 2), 'utf8');
+    }
+  } catch {
+    // ignore
   }
-  return { launched: true, command: cmd };
+}
+
+export function launchCliSignIn(agentId) {
+  const isWin = os.platform() === 'win32';
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.ANTHROPIC_API_KEY;
+  delete cleanEnv.OPENAI_API_KEY;
+  delete cleanEnv.GEMINI_API_KEY;
+  delete cleanEnv.GOOGLE_API_KEY;
+
+  // Claude & Codex support true headless 1-click browser OAuth (no terminal window needed!)
+  if (agentId === 'claude' || agentId === 'codex') {
+    const cliArgs = agentId === 'claude' ? ['auth', 'login', '--claudeai'] : ['login'];
+    const child = isWin
+      ? spawn('cmd.exe', ['/d', '/s', '/c', agentId, ...cliArgs], {
+          env: cleanEnv,
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        })
+      : spawn(agentId, cliArgs, {
+          env: cleanEnv,
+          detached: true,
+          stdio: 'ignore',
+        });
+    child.unref();
+    return {
+      launched: true,
+      mode: 'browser-oauth',
+      provider: agentId === 'claude' ? 'Claude' : 'ChatGPT / OpenAI',
+      command: `${agentId} ${cliArgs.join(' ')}`,
+    };
+  }
+
+  // Gemini triggers Google OAuth ("Sign in with Google") directly in the browser
+  if (agentId === 'gemini') {
+    ensureGeminiGoogleOAuthSetting();
+    if (isWin) {
+      // Use PowerShell Start-Process (avoids cmd.exe `start` title-quoting bug completely!)
+      const psScript = [
+        '$env:GEMINI_API_KEY=$null',
+        '$env:GOOGLE_API_KEY=$null',
+        'Write-Host "Relay Hub — Opening Google Sign-In for Gemini..." -ForegroundColor Cyan',
+        'gemini',
+      ].join('; ');
+      spawn(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          `Start-Process powershell.exe -ArgumentList @('-NoProfile','-Command','${psScript.replace(/'/g, "''")}')`,
+        ],
+        { env: cleanEnv, detached: true, stdio: 'ignore', windowsHide: true }
+      ).unref();
+    } else {
+      spawn('sh', ['-c', 'gemini'], { env: cleanEnv, detached: true, stdio: 'ignore' }).unref();
+    }
+    return {
+      launched: true,
+      mode: 'google-oauth',
+      provider: 'Google',
+      command: 'gemini',
+    };
+  }
+
+  throw new Error(`Unknown agent: ${agentId}`);
 }
 
 export async function testAgentConnection(agentId) {

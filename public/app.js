@@ -1726,18 +1726,30 @@ async function renderConnectModal() {
   el.connectAgentsList.innerHTML = '<div class="empty-note">Checking agents...</div>';
   try {
     const data = await api('/api/onboarding/status');
+    const webUrls = {
+      claude: 'https://claude.ai',
+      codex: 'https://chatgpt.com',
+      gemini: 'https://gemini.google.com',
+    };
+    const signInLabels = {
+      claude: 'Sign in with Claude',
+      codex: 'Sign in with ChatGPT',
+      gemini: 'Sign in with Google',
+    };
     el.connectAgentsList.innerHTML = data.agents
       .map((a) => {
-        const statusText = a.ready
-          ? a.hasApiKey
-            ? 'API Ready'
-            : 'CLI Signed In'
-          : a.cliAvailable
-            ? 'CLI Installed'
-            : 'Not Installed';
+        const statusText = a.cliSignedIn
+          ? a.authSource || 'Signed In'
+          : a.webBridgeConnected
+            ? 'Web Tab Live'
+            : a.hasApiKey
+              ? 'API Ready'
+              : a.cliAvailable
+                ? 'Ready to Sign In'
+                : 'Not Installed';
         const cliAction = !a.cliAvailable
           ? `<button type="button" class="btn-subtle" data-install-cli="${a.id}">Install CLI</button>`
-          : `<button type="button" class="btn-subtle" data-login-cli="${a.id}">${a.cliSignedIn ? 'Re-Sign In' : 'Sign In'}</button>`;
+          : `<button type="button" class="btn-subtle" data-login-cli="${a.id}">${a.cliSignedIn ? 'Switch Account' : signInLabels[a.id] || 'Sign In'}</button>`;
         return `
           <div class="connect-card">
             <div class="connect-card-head">
@@ -1749,6 +1761,7 @@ async function renderConnectModal() {
             </div>
             <div class="connect-card-row">
               ${cliAction}
+              <a class="btn-subtle" href="${webUrls[a.id]}" target="_blank" rel="noopener" style="text-decoration:none">Open Web</a>
               <input class="connect-key-input" type="password" data-quick-key="${a.id}" placeholder="${a.hasApiKey ? 'API key saved (replace...)' : 'Or paste API key...'}" />
               <button type="button" class="btn-subtle" data-save-test="${a.id}">Test</button>
             </div>
@@ -1915,8 +1928,39 @@ el.connectAgentsList?.addEventListener('click', async (e) => {
   const loginBtn = e.target.closest('[data-login-cli]');
   if (loginBtn) {
     const id = loginBtn.dataset.loginCli;
-    await api('/api/onboarding/login-cli', { method: 'POST', body: JSON.stringify({ agentId: id }) });
-    showToast(`Opened sign-in window for ${id}`);
+    loginBtn.disabled = true;
+    const origText = loginBtn.textContent;
+    loginBtn.textContent = 'Opening browser...';
+    try {
+      const res = await api('/api/onboarding/login-cli', { method: 'POST', body: JSON.stringify({ agentId: id }) });
+      showToast(`Complete ${res.provider || id} sign-in in your browser — Relay will update automatically`);
+      // Auto-poll onboarding status so the badge flips to Signed In as soon as browser OAuth finishes
+      let ticks = 0;
+      const poll = setInterval(async () => {
+        ticks += 1;
+        if (!el.connectDialog.open || ticks > 24) {
+          clearInterval(poll);
+          return;
+        }
+        try {
+          const st = await api('/api/onboarding/status');
+          const ag = st.agents?.find((x) => x.id === id);
+          if (ag?.cliSignedIn) {
+            clearInterval(poll);
+            await renderConnectModal();
+            await refreshAll();
+            showToast(`${AGENT_META[id].short} signed in!`);
+          }
+        } catch {}
+      }, 2500);
+    } catch (err) {
+      showToast(`Sign-in error: ${err.message}`);
+    } finally {
+      setTimeout(() => {
+        loginBtn.disabled = false;
+        loginBtn.textContent = origText;
+      }, 2000);
+    }
     return;
   }
 
