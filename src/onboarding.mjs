@@ -19,46 +19,91 @@ const CLI_PACKAGES = {
 };
 
 const activeAuthProcesses = new Map(); // agentId -> { child, startedAt, authUrl }
+let claudeAuthCache = { at: 0, result: null };
 
-function checkClaudeCliAuthReal() {
+export function resolveDirectCliSpawn(command, args = []) {
   const isWin = os.platform() === 'win32';
+  if (!isWin) return { exe: command, args };
+
+  const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const npmMods = path.join(appData, 'npm', 'node_modules');
+
+  if (command === 'claude') {
+    const nativeExe = path.join(npmMods, '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+    if (fs.existsSync(nativeExe)) return { exe: nativeExe, args };
+  } else if (command === 'codex') {
+    const jsEntry = path.join(npmMods, '@openai', 'codex', 'bin', 'codex.js');
+    if (fs.existsSync(jsEntry)) return { exe: process.execPath, args: [jsEntry, ...args] };
+  } else if (command === 'gemini') {
+    const jsEntry = path.join(npmMods, '@google', 'gemini-cli', 'bundle', 'gemini.js');
+    if (fs.existsSync(jsEntry)) return { exe: process.execPath, args: [jsEntry, ...args] };
+  }
+  return { exe: 'cmd.exe', args: ['/d', '/s', '/c', command, ...args] };
+}
+
+function openUrlFast(url) {
+  if (!url || !/^https:\/\//i.test(url)) return;
+  try {
+    if (os.platform() === 'win32') {
+      spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      }).unref();
+    } else if (os.platform() === 'darwin') {
+      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function checkClaudeCliAuthReal(force = false) {
+  const now = Date.now();
+  if (!force && claudeAuthCache.result && now - claudeAuthCache.at < 3500) {
+    return claudeAuthCache.result;
+  }
   const cleanEnv = { ...process.env };
   delete cleanEnv.ANTHROPIC_API_KEY;
+  const target = resolveDirectCliSpawn('claude', ['auth', 'status']);
+  let res = { signedIn: false, source: null };
   try {
-    const out = execFileSync(
-      isWin ? 'cmd.exe' : 'claude',
-      isWin ? ['/d', '/s', '/c', 'claude', 'auth', 'status'] : ['auth', 'status'],
-      { encoding: 'utf8', env: cleanEnv, stdio: ['ignore', 'pipe', 'pipe'], timeout: 4500 }
-    );
+    const out = execFileSync(target.exe, target.args, {
+      encoding: 'utf8',
+      env: cleanEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 3500,
+    });
     const parsed = JSON.parse(out.trim());
     if (parsed?.loggedIn) {
-      return {
+      res = {
         signedIn: true,
         source: parsed.subscriptionType ? `Claude ${parsed.subscriptionType}` : 'Claude subscription',
       };
     }
-    return { signedIn: false, source: null };
   } catch (err) {
-    // `claude auth status` exits code 1 with JSON `{ loggedIn: false }` when logged out
     try {
       const parsed = JSON.parse(String(err.stdout || '').trim());
       if (parsed?.loggedIn) {
-        return {
+        res = {
           signedIn: true,
           source: parsed.subscriptionType ? `Claude ${parsed.subscriptionType}` : 'Claude subscription',
         };
       }
-      return { signedIn: false, source: null };
     } catch {
-      return { signedIn: false, source: null };
+      res = { signedIn: false, source: null };
     }
   }
+  claudeAuthCache = { at: now, result: res };
+  return res;
 }
 
-function checkCliAuthHints(agentId) {
+function checkCliAuthHints(agentId, force = false) {
   const home = os.homedir();
   if (agentId === 'claude') {
-    return checkClaudeCliAuthReal();
+    return checkClaudeCliAuthReal(force);
   }
   if (agentId === 'codex') {
     const p = path.join(home, '.codex', 'auth.json');
@@ -234,16 +279,15 @@ function ensureGeminiGoogleOAuthSetting() {
   }
 }
 
-export function launchCliSignIn(agentId) {
-  const isWin = os.platform() === 'win32';
+export async function launchCliSignIn(agentId) {
   const cleanEnv = { ...process.env };
   delete cleanEnv.ANTHROPIC_API_KEY;
   delete cleanEnv.OPENAI_API_KEY;
   delete cleanEnv.GEMINI_API_KEY;
   delete cleanEnv.GOOGLE_API_KEY;
+  claudeAuthCache = { at: 0, result: null };
 
-  // Claude & Codex support 1-click browser OAuth!
-  // For Claude, Anthropic's browser callback may show a pasteable code — we keep stdin open so the UI can submit it cleanly!
+  // Claude & Codex: launch native binary directly (zero cmd.exe overhead!) and return captured OAuth URL fast
   if (agentId === 'claude' || agentId === 'codex') {
     const prev = activeAuthProcesses.get(agentId);
     if (prev?.child) {
@@ -253,25 +297,27 @@ export function launchCliSignIn(agentId) {
     }
 
     const cliArgs = agentId === 'claude' ? ['auth', 'login', '--claudeai'] : ['login'];
-    const child = isWin
-      ? spawn('cmd.exe', ['/d', '/s', '/c', agentId, ...cliArgs], {
-          env: cleanEnv,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-        })
-      : spawn(agentId, cliArgs, {
-          env: cleanEnv,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+    const target = resolveDirectCliSpawn(agentId, cliArgs);
+    const child = spawn(target.exe, target.args, {
+      env: cleanEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
 
     const entry = { child, startedAt: Date.now(), authUrl: null, needsCode: agentId === 'claude' };
     activeAuthProcesses.set(agentId, entry);
+
+    let resolveUrl;
+    const urlPromise = new Promise((r) => {
+      resolveUrl = r;
+    });
 
     const inspectOut = (buf) => {
       const str = buf.toString('utf8');
       const m = str.match(/https:\/\/[^\s"'<>]+/i);
       if (m && !entry.authUrl) {
         entry.authUrl = m[0];
+        resolveUrl(m[0]);
       }
     };
     child.stdout?.on('data', inspectOut);
@@ -287,37 +333,45 @@ export function launchCliSignIn(agentId) {
 
     child.on('close', () => {
       clearTimeout(killTimer);
+      resolveUrl(entry.authUrl);
       if (activeAuthProcesses.get(agentId) === entry) {
         activeAuthProcesses.delete(agentId);
       }
     });
 
+    // Wait briefly (up to 1.4s) to grab the live OAuth URL so UI can also offer an instant 1-click link
+    const authUrl = await Promise.race([
+      urlPromise,
+      new Promise((r) => setTimeout(() => r(entry.authUrl), 1400)),
+    ]);
+
     return {
       launched: true,
       mode: 'browser-oauth',
       needsCodeOption: agentId === 'claude',
+      authUrl: authUrl || null,
       provider: agentId === 'claude' ? 'Claude' : 'ChatGPT / OpenAI',
       command: `${agentId} ${cliArgs.join(' ')}`,
     };
   }
 
-  // Gemini triggers Google OAuth ("Sign in with Google") directly in the browser!
-  // We run `gemini -p "ping"` silently and auto-answer `Y` to "Opening authentication page in your browser. Do you want to continue? [Y/n]:"
+  // Gemini: spawn node gemini.js directly, immediately answer `Y`, and open Google OAuth via fast rundll32!
   if (agentId === 'gemini') {
     ensureGeminiGoogleOAuthSetting();
-    const child = isWin
-      ? spawn('cmd.exe', ['/d', '/s', '/c', 'gemini', '-p', 'ping'], {
-          env: cleanEnv,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-        })
-      : spawn('gemini', ['-p', 'ping'], {
-          env: cleanEnv,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+    const target = resolveDirectCliSpawn('gemini', ['-p', 'ping']);
+    const child = spawn(target.exe, target.args, {
+      env: cleanEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
 
     let confirmed = false;
-    let openedFallbackUrl = false;
+    let capturedUrl = null;
+    let resolveUrl;
+    const urlPromise = new Promise((r) => {
+      resolveUrl = r;
+    });
+
     const confirmOnce = () => {
       if (confirmed) return;
       confirmed = true;
@@ -333,21 +387,19 @@ export function launchCliSignIn(agentId) {
         confirmOnce();
       }
       const urlMatch = str.match(/https:\/\/accounts\.google\.com\/[^\s"'<>]+/i);
-      if (urlMatch && !openedFallbackUrl) {
-        openedFallbackUrl = true;
-        if (isWin) {
-          try {
-            spawn('explorer.exe', [urlMatch[0]], { detached: true, stdio: 'ignore' }).unref();
-          } catch {}
-        }
+      if (urlMatch && !capturedUrl) {
+        capturedUrl = urlMatch[0];
+        openUrlFast(capturedUrl);
+        resolveUrl(capturedUrl);
       }
     };
 
     child.stdout?.on('data', inspectChunk);
     child.stderr?.on('data', inspectChunk);
 
-    const fallbackConfirm = setTimeout(confirmOnce, 1800);
-    fallbackConfirm.unref?.();
+    // Send Y immediately after 250ms instead of waiting 1.8s so browser launches right away
+    const fastConfirm = setTimeout(confirmOnce, 250);
+    fastConfirm.unref?.();
 
     const maxWait = setTimeout(() => {
       try {
@@ -357,13 +409,20 @@ export function launchCliSignIn(agentId) {
     maxWait.unref?.();
 
     child.on('close', () => {
-      clearTimeout(fallbackConfirm);
+      clearTimeout(fastConfirm);
       clearTimeout(maxWait);
+      resolveUrl(capturedUrl);
     });
+
+    const authUrl = await Promise.race([
+      urlPromise,
+      new Promise((r) => setTimeout(() => r(capturedUrl), 1400)),
+    ]);
 
     return {
       launched: true,
       mode: 'google-oauth',
+      authUrl: authUrl || null,
       provider: 'Google',
       command: 'gemini (Google OAuth)',
     };
@@ -385,7 +444,8 @@ export async function submitCliAuthCode(agentId, code) {
     const finish = () => {
       if (settled) return;
       settled = true;
-      const auth = checkCliAuthHints(agentId);
+      claudeAuthCache = { at: 0, result: null };
+      const auth = checkCliAuthHints(agentId, true);
       resolve({ ok: auth.signedIn, signedIn: auth.signedIn, source: auth.source });
     };
     entry.child.once('close', finish);

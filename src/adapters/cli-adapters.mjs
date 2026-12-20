@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { DATA_DIR, ROOT_DIR, ensureDataDir } from '../config.mjs';
 import { logEvent } from '../logger.mjs';
+import { resolveDirectCliSpawn } from '../onboarding.mjs';
 
 function ensureRelayMcpConfigFile() {
   ensureDataDir();
@@ -24,21 +25,15 @@ function ensureRelayMcpConfigFile() {
 
 function spawnJsonlCli(command, args, { cwd, stdinText, onLine, onPlainChunk, signal, stripEnvKeys = [] }) {
   return new Promise((resolve, reject) => {
-    const isWin = os.platform() === 'win32';
     const childEnv = { ...process.env };
     for (const k of stripEnvKeys) delete childEnv[k];
-    const child = isWin
-      ? spawn('cmd.exe', ['/d', '/s', '/c', command, ...args], {
-          cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
-          env: childEnv,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-        })
-      : spawn(command, args, {
-          cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
-          env: childEnv,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+    const target = resolveDirectCliSpawn(command, args);
+    const child = spawn(target.exe, target.args, {
+      cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
 
     let rawStdout = '';
     let lineBuffer = '';

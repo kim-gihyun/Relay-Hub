@@ -1768,6 +1768,7 @@ async function renderConnectModal() {
             <div class="connect-card-row hidden" data-auth-code-row="${a.id}">
               <input class="connect-key-input" type="text" data-auth-code-input="${a.id}" placeholder="If browser gave a code, paste it here..." autocomplete="off" />
               <button type="button" class="btn-primary" data-submit-auth-code="${a.id}">Complete Sign-In</button>
+              <a class="btn-subtle hidden" data-auth-url-link="${a.id}" href="#" target="_blank" rel="noopener" style="text-decoration:none">Open Link</a>
             </div>
           </div>
         `;
@@ -1940,6 +1941,13 @@ el.connectAgentsList?.addEventListener('click', async (e) => {
       if (res.needsCodeOption) {
         const codeRow = el.connectAgentsList.querySelector(`[data-auth-code-row="${id}"]`);
         codeRow?.classList.remove('hidden');
+      }
+      if (res.authUrl) {
+        const link = el.connectAgentsList.querySelector(`[data-auth-url-link="${id}"]`);
+        if (link) {
+          link.href = res.authUrl;
+          link.classList.remove('hidden');
+        }
       }
       showToast(
         res.needsCodeOption

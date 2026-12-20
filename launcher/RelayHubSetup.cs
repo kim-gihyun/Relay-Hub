@@ -15,7 +15,7 @@ namespace RelayHubInstaller
     static class Program
     {
         private const string AppName = "Relay Hub";
-        private const string AppVersion = "0.5.4";
+        private const string AppVersion = "0.5.5";
         private const string UninstallRegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\RelayHub";
 
         [STAThread]

@@ -414,7 +414,7 @@ export function createRelayServer({
 
       if (pathname === '/api/onboarding/login-cli' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, launchCliSignIn(body.agentId));
+        return sendJson(res, 200, await launchCliSignIn(body.agentId));
       }
 
       if (pathname === '/api/onboarding/submit-code' && req.method === 'POST') {
