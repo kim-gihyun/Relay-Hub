@@ -256,34 +256,71 @@ export function launchCliSignIn(agentId) {
     };
   }
 
-  // Gemini triggers Google OAuth ("Sign in with Google") directly in the browser
+  // Gemini triggers Google OAuth ("Sign in with Google") directly in the browser!
+  // We run `gemini -p "ping"` silently and auto-answer `Y` to "Opening authentication page in your browser. Do you want to continue? [Y/n]:"
   if (agentId === 'gemini') {
     ensureGeminiGoogleOAuthSetting();
-    if (isWin) {
-      // Use PowerShell Start-Process (avoids cmd.exe `start` title-quoting bug completely!)
-      const psScript = [
-        '$env:GEMINI_API_KEY=$null',
-        '$env:GOOGLE_API_KEY=$null',
-        'Write-Host "Relay Hub — Opening Google Sign-In for Gemini..." -ForegroundColor Cyan',
-        'gemini',
-      ].join('; ');
-      spawn(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-Command',
-          `Start-Process powershell.exe -ArgumentList @('-NoProfile','-Command','${psScript.replace(/'/g, "''")}')`,
-        ],
-        { env: cleanEnv, detached: true, stdio: 'ignore', windowsHide: true }
-      ).unref();
-    } else {
-      spawn('sh', ['-c', 'gemini'], { env: cleanEnv, detached: true, stdio: 'ignore' }).unref();
-    }
+    const child = isWin
+      ? spawn('cmd.exe', ['/d', '/s', '/c', 'gemini', '-p', 'ping'], {
+          env: cleanEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        })
+      : spawn('gemini', ['-p', 'ping'], {
+          env: cleanEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+
+    let confirmed = false;
+    let openedFallbackUrl = false;
+    const confirmOnce = () => {
+      if (confirmed) return;
+      confirmed = true;
+      try {
+        child.stdin.write('Y\n');
+        child.stdin.end();
+      } catch {}
+    };
+
+    const inspectChunk = (buf) => {
+      const str = buf.toString('utf8');
+      if (/Do you want to continue|\[Y\/n\]/i.test(str)) {
+        confirmOnce();
+      }
+      const urlMatch = str.match(/https:\/\/accounts\.google\.com\/[^\s"'<>]+/i);
+      if (urlMatch && !openedFallbackUrl) {
+        openedFallbackUrl = true;
+        if (isWin) {
+          try {
+            spawn('explorer.exe', [urlMatch[0]], { detached: true, stdio: 'ignore' }).unref();
+          } catch {}
+        }
+      }
+    };
+
+    child.stdout?.on('data', inspectChunk);
+    child.stderr?.on('data', inspectChunk);
+
+    const fallbackConfirm = setTimeout(confirmOnce, 1800);
+    fallbackConfirm.unref?.();
+
+    const maxWait = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+    }, 180000);
+    maxWait.unref?.();
+
+    child.on('close', () => {
+      clearTimeout(fallbackConfirm);
+      clearTimeout(maxWait);
+    });
+
     return {
       launched: true,
       mode: 'google-oauth',
       provider: 'Google',
-      command: 'gemini',
+      command: 'gemini (Google OAuth)',
     };
   }
 

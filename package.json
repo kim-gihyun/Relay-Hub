@@ -1,6 +1,6 @@
 {
   "name": "relay-hub",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "type": "module",
   "description": "Local-first cross-agent memory hub, MCP server, and unified multi-agent command center for Claude, ChatGPT/Codex, and Gemini/Antigravity.",
   "scripts": {
