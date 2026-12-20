@@ -35,7 +35,7 @@ import {
 import {
   detectCrossChatHandoffIntent,
   extractExternalSessionContext,
-  findMatchingExternalSession,
+  findAllMatchingExternalSessions,
   readNativeAgentMemories,
   searchExternalSessions,
 } from './harvester.mjs';
@@ -476,8 +476,9 @@ export function createRelayServer({
                 ? { ...(current.agents[id].options || {}), ...incoming.options }
                 : current.agents[id].options,
               cliCommand: incoming.cliCommand ?? current.agents[id].cliCommand,
-              apiKey:
-                incoming.apiKey !== undefined
+              apiKey: incoming.clearApiKey
+                ? ''
+                : incoming.apiKey !== undefined
                   ? incoming.apiKey
                   : current.agents[id].apiKey,
             };
@@ -792,10 +793,9 @@ export function createRelayServer({
           routing.mode = 'compare';
         }
 
-        // Natural-language cross-chat handoff ("from the antigravity ... chat, continue using claude code fable")
-        // Also supports Fan-Out Compare ("from my claude cowork chat, compare with codex and antigravity")
+        // Natural-language cross-chat handoff (supports 1 or multiple referenced chats across Antigravity/Claude/Codex/Gemini!)
         const crossChatIntent = detectCrossChatHandoffIntent(prompt);
-        let matchedExternalSession = null;
+        let matchedExternalSessions = [];
         let matchedExternalContext = '';
         if (crossChatIntent) {
           if (crossChatIntent.wantsFanOutCompare) {
@@ -810,9 +810,11 @@ export function createRelayServer({
             const targetAg = crossChatIntent.targetAgent || routing.agents[0];
             if (targetAg) modelOverrides[targetAg] = crossChatIntent.targetModel;
           }
-          matchedExternalSession = findMatchingExternalSession(store, crossChatIntent);
-          if (matchedExternalSession) {
-            matchedExternalContext = extractExternalSessionContext(matchedExternalSession, 12);
+          matchedExternalSessions = findAllMatchingExternalSessions(store, crossChatIntent);
+          if (matchedExternalSessions.length) {
+            matchedExternalContext = matchedExternalSessions
+              .map((sess) => extractExternalSessionContext(sess, 10))
+              .join('\n\n---\n\n');
           }
         }
 
@@ -847,32 +849,35 @@ export function createRelayServer({
         });
         sendSse(res, 'user_turn', userTurn);
 
-        if (matchedExternalSession && matchedExternalContext) {
-          const fromPlatform = matchedExternalSession.source_platform;
+        if (matchedExternalSessions.length) {
           const toPrimary = routing.agents[0] || 'claude';
-          const extSummary = `Pulled existing ${fromPlatform} chat "${matchedExternalSession.title}" -> ${toPrimary}`;
-          const extHandoffTurn = store.addTurn({
-            missionId,
-            role: 'handoff',
-            agent: fromPlatform,
-            mode: 'external_handoff',
-            content: extSummary,
-            metadata: {
-              fromAgent: fromPlatform,
-              toAgent: toPrimary,
-              externalSessionId: matchedExternalSession.id,
-              externalTitle: matchedExternalSession.title,
-              approxTokens: Math.ceil(matchedExternalContext.length / 4),
-              packet: {
-                protocol: 'relay-external-handoff/v1',
-                source_platform: fromPlatform,
-                source_title: matchedExternalSession.title,
-                external_id: matchedExternalSession.external_id,
-                imported_context: matchedExternalContext,
+          for (const matchedSess of matchedExternalSessions) {
+            const ctx = extractExternalSessionContext(matchedSess, 10);
+            const fromPlatform = matchedSess.source_platform;
+            const extSummary = `Pulled existing ${fromPlatform} chat "${matchedSess.title}" -> ${toPrimary}`;
+            const extHandoffTurn = store.addTurn({
+              missionId,
+              role: 'handoff',
+              agent: fromPlatform,
+              mode: 'external_handoff',
+              content: extSummary,
+              metadata: {
+                fromAgent: fromPlatform,
+                toAgent: toPrimary,
+                externalSessionId: matchedSess.id,
+                externalTitle: matchedSess.title,
+                approxTokens: Math.ceil(ctx.length / 4),
+                packet: {
+                  protocol: 'relay-external-handoff/v1',
+                  source_platform: fromPlatform,
+                  source_title: matchedSess.title,
+                  external_id: matchedSess.external_id,
+                  imported_context: ctx,
+                },
               },
-            },
-          });
-          sendSse(res, 'handoff', extHandoffTurn);
+            });
+            sendSse(res, 'handoff', extHandoffTurn);
+          }
         }
 
         const runSingleStep = async (

@@ -446,7 +446,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     });
     assert.equal(localStatus.status, 200);
     const localStatusJson = await localStatus.json();
-    assert.equal(localStatusJson.version, '0.5.0');
+    assert.equal(localStatusJson.version, '0.5.1');
 
     // Web Bridge endpoint still allows ChatGPT/Claude/Gemini web origins
     const bridgeOk = await fetch(`${started.url}/api/bridge/status`, {
@@ -458,7 +458,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     const diagRes = await fetch(`${started.url}/api/diagnostics`);
     assert.equal(diagRes.status, 200);
     const diag = await diagRes.json();
-    assert.equal(diag.version, '0.5.0');
+    assert.equal(diag.version, '0.5.1');
     assert.equal(diag.agents.length, 3);
     assert.ok(Array.isArray(diag.mcpApps));
 
@@ -596,6 +596,15 @@ test('v0.5.0: Two-Way Web Bridge dispatch (free/paid web tabs), Claude Cowork Fa
   assert.equal(fanIntent.sourcePlatform, 'claude-cowork');
   assert.equal(fanIntent.wantsFanOutCompare, true);
   assert.deepEqual(fanIntent.fanOutAgents, ['codex', 'gemini']);
+
+  // 1b. Natural-language "take the antigravity chat for the relay hub ... and branch (from codex)"
+  const multiRef = detectCrossChatHandoffIntent(
+    'take the antigravity chat for the relay hub and\n1. make a summary\n3. similar to the Relay Hub (from the antigravity) and branch (from codex)'
+  );
+  assert.ok(multiRef);
+  assert.equal(multiRef.sourcePlatform, 'antigravity');
+  assert.ok(multiRef.queryTokens.includes('relay'));
+  assert.ok(multiRef.extraRefs.some((r) => r.sourcePlatform === 'codex' && r.queryTokens.includes('branch')));
 
   // 2. Non-destructive managed Memory Bus upsert
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-membus-'));

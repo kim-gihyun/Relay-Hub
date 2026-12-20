@@ -22,17 +22,21 @@ function ensureRelayMcpConfigFile() {
   return cfgPath;
 }
 
-function spawnJsonlCli(command, args, { cwd, stdinText, onLine, onPlainChunk, signal }) {
+function spawnJsonlCli(command, args, { cwd, stdinText, onLine, onPlainChunk, signal, stripEnvKeys = [] }) {
   return new Promise((resolve, reject) => {
     const isWin = os.platform() === 'win32';
+    const childEnv = { ...process.env };
+    for (const k of stripEnvKeys) delete childEnv[k];
     const child = isWin
       ? spawn('cmd.exe', ['/d', '/s', '/c', command, ...args], {
           cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
+          env: childEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
         })
       : spawn(command, args, {
           cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
+          env: childEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
 
@@ -155,6 +159,7 @@ export async function runClaudeCli({
     const { rawStdout } = await spawnJsonlCli(cliCommand, ['ultrareview'], {
       cwd: workspacePath,
       stdinText: '',
+      stripEnvKeys: ['ANTHROPIC_API_KEY'],
       onPlainChunk: onChunk,
       signal,
     });
@@ -210,6 +215,7 @@ export async function runClaudeCli({
     cwd: workspacePath,
     stdinText: finalPrompt,
     signal,
+    stripEnvKeys: ['ANTHROPIC_API_KEY'],
     onLine: (line) => {
       let ev;
       try {
@@ -324,10 +330,15 @@ export async function runCodexCli({
     ? ''
     : buildPowerDirective(options) + buildAttachmentNote(attachments) + prompt;
 
+  const codexStrip = fs.existsSync(path.join(os.homedir(), '.codex', 'auth.json'))
+    ? ['OPENAI_API_KEY']
+    : [];
+
   await spawnJsonlCli(cliCommand, args, {
     cwd: workspacePath,
     stdinText: finalPrompt,
     signal,
+    stripEnvKeys: codexStrip,
     onLine: (line) => {
       let ev;
       try {
@@ -428,10 +439,15 @@ export async function runGeminiCli({
   let plainFallback = '';
   onActivity?.('Thinking…');
 
+  const gemStrip = fs.existsSync(path.join(os.homedir(), '.gemini', 'oauth_creds.json'))
+    ? ['GEMINI_API_KEY', 'GOOGLE_API_KEY']
+    : [];
+
   await spawnJsonlCli(cliCommand, args, {
     cwd: workspacePath,
     stdinText: depthHint + prompt,
     signal,
+    stripEnvKeys: gemStrip,
     onLine: (line) => {
       let ev;
       try {

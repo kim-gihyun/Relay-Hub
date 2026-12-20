@@ -116,7 +116,8 @@ function scanClaudeCodeSessions(store) {
           const text = extractTextContent(rec.message?.content ?? rec.content);
           if (text && (role === 'user' || role === 'assistant')) {
             turns += 1;
-            if (!firstUser && role === 'user') firstUser = text;
+            const isNoisy = /^\s*(?:<task-notification>|<system-reminder>|\[Request interrupted|\[Image:)/i.test(text);
+            if (!firstUser && role === 'user' && !isNoisy) firstUser = text;
             lastText = text;
           }
         } catch {
@@ -184,6 +185,18 @@ function scanCodexSessions(store) {
   let count = 0;
   const seen = new Set();
   const memorySummaries = loadCodexMemorySummaries();
+  const indexNames = new Map();
+  const idxPath = path.join(codexDir, 'session_index.jsonl');
+  if (fs.existsSync(idxPath)) {
+    for (const line of readTailLines(idxPath, 256000)) {
+      try {
+        const rec = JSON.parse(line);
+        if (rec.id && (rec.thread_name || rec.title)) {
+          indexNames.set(rec.id, String(rec.thread_name || rec.title).replace(/\s+/g, ' ').trim());
+        }
+      } catch {}
+    }
+  }
 
   // 1. Primary: Codex native SQLite state database (threads table)
   const stateDb = openReadOnlySqlite(path.join(codexDir, 'state_5.sqlite'));
@@ -205,13 +218,15 @@ function scanCodexSessions(store) {
           mem?.summary || mem?.rawMemory || `Codex thread in ${row.cwd || 'workspace'}`;
         const updatedMs =
           row.updated_at > 1e12 ? row.updated_at : Number(row.updated_at || 0) * 1000;
+        const cleanRowTitle = String(row.title || '')
+          .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const bestTitle = indexNames.get(row.id) || cleanRowTitle || mem?.slug || `Codex ${row.id.slice(0, 8)}`;
         store.upsertExternalSession({
           sourcePlatform: 'codex',
           externalId: row.id,
-          title: (row.title || mem?.slug || `Codex ${row.id.slice(0, 8)}`)
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 96),
+          title: bestTitle.slice(0, 96),
           workspacePath: row.cwd || '',
           snippet: scrubSecrets(String(snippetSrc).replace(/\s+/g, ' ').trim().slice(0, 260)).text,
           rawPath: row.rollout_path || '',
@@ -230,7 +245,6 @@ function scanCodexSessions(store) {
   }
 
   // 2. Fallback/supplement: session_index.jsonl
-  const idxPath = path.join(codexDir, 'session_index.jsonl');
   if (fs.existsSync(idxPath)) {
     for (const line of readTailLines(idxPath, 128000).slice(-40)) {
       try {
@@ -820,9 +834,11 @@ export function extractExternalSessionContext(session, maxTurns = 12) {
 
 const STOP_WORDS = new Set([
   'the', 'a', 'an', 'in', 'on', 'of', 'to', 'for', 'and', 'or', 'my', 'our', 'from', 'with',
-  'using', 'use', 'continue', 'resume', 'pick', 'up', 'where', 'left', 'off', 'chat', 'session',
+  'using', 'use', 'take', 'pull', 'load', 'read', 'grab', 'check', 'open', 'summarize', 'make',
+  'continue', 'resume', 'pick', 'up', 'where', 'left', 'off', 'chat', 'session', 'chats',
   'conversation', 'thread', 'please', 'can', 'you', 'now', 'into', 'this', 'that', 'smth', 'like',
-  'antigravity', 'claude', 'code', 'codex', 'chatgpt', 'gemini', 'relay', 'relayhub',
+  'similar', 'other', 'apps', 'could', 'what', 'about',
+  'antigravity', 'claude', 'code', 'codex', 'chatgpt', 'gemini', 'relayhub',
   'opus', 'sonnet', 'haiku', 'fable', 'astra', 'sol', 'terra', 'luna', 'neon', 'carbon', 'hydrogen',
 ]);
 
@@ -867,13 +883,20 @@ export function detectCrossChatHandoffIntent(rawPrompt) {
   const slashContinue = prompt.match(/^\/continue\s+([\s\S]+)$/i);
   const naturalMatch =
     !slashContinue &&
-    /(?:^|\b)(?:from\s+(?:the\s+|my\s+)?[\w\s.-]{2,80}?(?:chat|session|conversation|thread)|(?:continue|resume|pick\s+up|compare)\s+(?:from|where)\b)/i.test(
+    /(?:^|\b)(?:(?:from|take|use|pull|load|read|grab|check|summarize)\s+(?:the\s+|my\s+)?[\w\s.-]{2,80}?(?:chat|session|conversation|thread)|(?:continue|resume|pick\s+up|compare)\s+(?:from|where)\b|\(\s*from\s+(?:the\s+)?(?:antigravity|claude|codex|chatgpt|gemini)\b)/i.test(
       prompt
     );
 
   if (!slashContinue && !naturalMatch) return null;
 
   let sourceSegment = slashContinue ? slashContinue[1] : prompt;
+  // If prompt has a numbered list or newline, keep the first line/clause as the primary source segment
+  if (!slashContinue && sourceSegment.includes('\n')) {
+    const firstLine = sourceSegment.split(/\r?\n/)[0];
+    if (normalizeSourcePlatform(firstLine)) {
+      sourceSegment = firstLine;
+    }
+  }
   let targetSegment = '';
   const continueSplit = sourceSegment.match(/\b(?:continue|resume|switch|hand\s*off|compare|run\s+both|fan\s*out)\b([\s\S]*)$/i);
   if (continueSplit && !slashContinue) {
@@ -934,10 +957,59 @@ export function detectCrossChatHandoffIntent(rawPrompt) {
     targetModel,
     wantsFanOutCompare: Boolean(wantsCompare || fanOutAgents),
     fanOutAgents,
+    extraRefs: extractParentheticalRefs(prompt),
   };
 }
 
-export function searchExternalSessions(store, query = '', { platform = null, limit = 20 } = {}) {
+function extractParentheticalRefs(prompt) {
+  const refs = [];
+  const re = /([a-zA-Z0-9][a-zA-Z0-9\s._-]{1,42}?)\s*\(\s*from\s+(?:the\s+)?(antigravity|claude(?:\s+cowork|\s+work|\s+code|\s+web)?|codex|chatgpt|gemini(?:\s+web)?)\s*\)/gi;
+  for (const m of String(prompt || '').matchAll(re)) {
+    const rawTopic = m[1].trim().split(/\b(?:and|to|the|like|similar|with|of|for)\b/i).pop().trim();
+    const plat = normalizeSourcePlatform(m[2]);
+    if (plat && rawTopic.length >= 2) {
+      const tokens = rawTopic
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+      if (tokens.length) {
+        refs.push({ sourcePlatform: plat, queryTokens: tokens, rawQuery: tokens.join(' ') });
+      }
+    }
+  }
+  return refs;
+}
+
+function deepScoreSessionContent(session, tokens) {
+  if (!tokens.length) return 0;
+  let haystack = '';
+  if (session.source_platform === 'antigravity' && session.external_id) {
+    const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', session.external_id);
+    if (fs.existsSync(brainDir)) {
+      try {
+        for (const f of fs.readdirSync(brainDir).filter((n) => n.endsWith('.md')).slice(0, 3)) {
+          haystack += ' ' + fs.readFileSync(path.join(brainDir, f), 'utf8').slice(0, 4000);
+        }
+      } catch {}
+    }
+  }
+  if (session.raw_path && fs.existsSync(session.raw_path) && !session.raw_path.endsWith('.zst')) {
+    const st = safeStat(session.raw_path);
+    if (st?.isFile()) {
+      haystack += ' ' + readTailLines(session.raw_path, 32000).join(' ');
+    }
+  }
+  if (!haystack) return 0;
+  const low = haystack.toLowerCase();
+  let score = 0;
+  for (const tok of tokens) {
+    if (low.includes(tok)) score += 2;
+  }
+  return score;
+}
+
+export function searchExternalSessions(store, query = '', { platform = null, limit = 20, deep = false } = {}) {
   let sessions = store.listExternalSessions(80);
   if (!sessions.length) {
     harvestExternalSessions(store);
@@ -949,8 +1021,8 @@ export function searchExternalSessions(store, query = '', { platform = null, lim
     .split(/\s+/)
     .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
 
-  const scored = sessions
-    .filter((s) => !platform || s.source_platform === platform)
+  const candidates = sessions.filter((s) => !platform || s.source_platform === platform);
+  let scored = candidates
     .map((s) => {
       if (!tokens.length) return { session: s, score: 1 };
       const titleLow = String(s.title || '').toLowerCase();
@@ -964,8 +1036,21 @@ export function searchExternalSessions(store, query = '', { platform = null, lim
       }
       return { session: s, score };
     })
-    .filter((x) => x.score > 0)
-    .sort((a, b) => b.score - a.score || String(b.session.last_activity_at || '').localeCompare(String(a.session.last_activity_at || '')));
+    .filter((x) => x.score > 0);
+
+  // Deep fallback: search inside local transcript/artifact contents on that platform (e.g. "relay hub" inside Antigravity transcript)
+  if (!scored.length && deep && tokens.length) {
+    scored = candidates
+      .slice(0, 15)
+      .map((s) => ({ session: s, score: deepScoreSessionContent(s, tokens) }))
+      .filter((x) => x.score > 0);
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      String(b.session.last_activity_at || '').localeCompare(String(a.session.last_activity_at || ''))
+  );
 
   return scored.slice(0, limit).map((x) => ({ ...x.session, matchScore: x.score }));
 }
@@ -975,24 +1060,42 @@ export function findMatchingExternalSession(store, intent) {
   let hits = searchExternalSessions(store, intent.rawQuery, {
     platform: intent.sourcePlatform,
     limit: 5,
+    deep: true,
   });
   if (!hits.length && intent.sourcePlatform) {
-    // Refresh harvest once in case a brand-new chat just happened in Antigravity/Claude/Codex
     harvestExternalSessions(store);
     hits = searchExternalSessions(store, intent.rawQuery, {
       platform: intent.sourcePlatform,
       limit: 5,
+      deep: true,
     });
   }
-  // If user mentioned platform but no specific title keywords matched, grab the latest chat on that platform
   if (!hits.length && intent.sourcePlatform && !intent.queryTokens.length) {
     hits = searchExternalSessions(store, '', { platform: intent.sourcePlatform, limit: 1 });
   }
-  // If no platform match, try across all platforms
   if (!hits.length && intent.queryTokens.length) {
-    hits = searchExternalSessions(store, intent.rawQuery, { platform: null, limit: 3 });
+    hits = searchExternalSessions(store, intent.rawQuery, { platform: null, limit: 3, deep: true });
   }
   return hits[0] || null;
+}
+
+export function findAllMatchingExternalSessions(store, intent) {
+  if (!intent) return [];
+  const results = [];
+  const seenIds = new Set();
+  const tryAdd = (subIntent) => {
+    const hit = findMatchingExternalSession(store, subIntent);
+    if (hit && !seenIds.has(hit.id)) {
+      seenIds.add(hit.id);
+      results.push(hit);
+    }
+  };
+  tryAdd(intent);
+  for (const extra of intent.extraRefs || []) {
+    if (results.length >= 3) break;
+    tryAdd(extra);
+  }
+  return results;
 }
 
 const isMain =

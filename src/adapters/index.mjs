@@ -11,9 +11,9 @@ export function resolveAgentMode(agentCfg, agentId = null) {
   if (agentCfg.mode && agentCfg.mode !== 'auto') {
     return agentCfg.mode;
   }
-  if (agentCfg.apiKey) return 'api';
   const cli = detectCli(agentCfg.cliCommand);
   if (cli.available) return 'cli';
+  if (agentCfg.apiKey) return 'api';
   if (agentId && isWebBridgeReadyForAgent(agentId)) return 'web';
   return 'sim';
 }
@@ -95,7 +95,7 @@ export async function executeAgentTurn({
     );
   }
 
-  if (mode === 'cli') {
+  const runCli = async () => {
     if (agentId === 'claude') {
       return finalize(
         await runClaudeCli({
@@ -144,50 +144,65 @@ export async function executeAgentTurn({
         })
       );
     }
+    throw new Error(`No CLI runner for ${agentId}`);
+  };
+
+  if (mode === 'cli') {
+    return runCli();
   }
 
   if (mode === 'api') {
-    if (agentId === 'claude') {
-      return finalize(
-        await runAnthropicApi({
-          apiKey: agentCfg.apiKey,
-          model: chosenModel,
-          thinking: chosenThinking,
-          attachments,
-          systemPrompt: BASE_SYSTEM_PROMPT,
-          prompt: compiledPrompt,
-          onChunk,
-          signal,
-        })
-      );
-    }
-    if (agentId === 'codex') {
-      return finalize(
-        await runOpenAiApi({
-          apiKey: agentCfg.apiKey,
-          model: chosenModel,
-          thinking: chosenThinking,
-          attachments,
-          systemPrompt: BASE_SYSTEM_PROMPT,
-          prompt: compiledPrompt,
-          onChunk,
-          signal,
-        })
-      );
-    }
-    if (agentId === 'gemini') {
-      return finalize(
-        await runGeminiApi({
-          apiKey: agentCfg.apiKey,
-          model: chosenModel,
-          thinking: chosenThinking,
-          attachments,
-          systemPrompt: BASE_SYSTEM_PROMPT,
-          prompt: compiledPrompt,
-          onChunk,
-          signal,
-        })
-      );
+    try {
+      if (agentId === 'claude') {
+        return finalize(
+          await runAnthropicApi({
+            apiKey: agentCfg.apiKey,
+            model: chosenModel,
+            thinking: chosenThinking,
+            attachments,
+            systemPrompt: BASE_SYSTEM_PROMPT,
+            prompt: compiledPrompt,
+            onChunk,
+            signal,
+          })
+        );
+      }
+      if (agentId === 'codex') {
+        return finalize(
+          await runOpenAiApi({
+            apiKey: agentCfg.apiKey,
+            model: chosenModel,
+            thinking: chosenThinking,
+            attachments,
+            systemPrompt: BASE_SYSTEM_PROMPT,
+            prompt: compiledPrompt,
+            onChunk,
+            signal,
+          })
+        );
+      }
+      if (agentId === 'gemini') {
+        return finalize(
+          await runGeminiApi({
+            apiKey: agentCfg.apiKey,
+            model: chosenModel,
+            thinking: chosenThinking,
+            attachments,
+            systemPrompt: BASE_SYSTEM_PROMPT,
+            prompt: compiledPrompt,
+            onChunk,
+            signal,
+          })
+        );
+      }
+    } catch (apiErr) {
+      const msg = String(apiErr?.message || '');
+      const isAuthErr = /401|authentication_error|invalid.?x-api-key|invalid_api_key/i.test(msg);
+      if (isAuthErr && detectCli(agentCfg.cliCommand).available) {
+        onActivity?.(`API key rejected — switching to ${agentId} CLI…`);
+        return runCli();
+      }
+      throw apiErr;
     }
   }
 

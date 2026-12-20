@@ -1095,8 +1095,8 @@ function openSettingsModal() {
               </select>
             </div>
             <div class="settings-field">
-              <label>API Key</label>
-              <input name="${id}_apiKey" type="password" placeholder="${a.hasApiKey ? 'Saved' : 'Optional'}" autocomplete="off" />
+              <label>API Key ${a.hasApiKey ? `<button type="button" class="link-btn danger" data-clear-key="${id}" style="margin-left:6px">Clear</button>` : ''}</label>
+              <input name="${id}_apiKey" type="password" placeholder="${a.hasApiKey ? 'Saved (CLI preferred in Auto)' : 'Optional'}" autocomplete="off" />
             </div>
           </div>
         </div>
@@ -1648,6 +1648,24 @@ el.searchResults.addEventListener('click', async (e) => {
 el.btnOpenSettings.addEventListener('click', openSettingsModal);
 el.btnCloseSettings.addEventListener('click', () => el.settingsDialog.close());
 el.btnCancelSettings.addEventListener('click', () => el.settingsDialog.close());
+
+el.settingsAgentsGrid?.addEventListener('click', async (e) => {
+  const clearBtn = e.target.closest('[data-clear-key]');
+  if (!clearBtn) return;
+  const id = clearBtn.dataset.clearKey;
+  try {
+    const updated = await api('/api/config', {
+      method: 'PUT',
+      body: JSON.stringify({ agents: { [id]: { clearApiKey: true } } }),
+    });
+    state.status = { ...state.status, agents: updated.agents, config: updated.config };
+    renderStatus();
+    openSettingsModal();
+    showToast(`Cleared saved ${AGENT_META[id].short} API key (using CLI)`);
+  } catch (err) {
+    showToast(`Clear failed: ${err.message}`);
+  }
+});
 
 el.settingsForm.addEventListener('submit', async (e) => {
   e.preventDefault();

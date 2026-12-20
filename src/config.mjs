@@ -317,16 +317,6 @@ export function loadConfig() {
     agents,
   };
 
-  if (!merged.agents.claude.apiKey && process.env.ANTHROPIC_API_KEY) {
-    merged.agents.claude.apiKey = process.env.ANTHROPIC_API_KEY;
-  }
-  if (!merged.agents.codex.apiKey && process.env.OPENAI_API_KEY) {
-    merged.agents.codex.apiKey = process.env.OPENAI_API_KEY;
-  }
-  if (!merged.agents.gemini.apiKey && (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)) {
-    merged.agents.gemini.apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  }
-
   return merged;
 }
 
@@ -415,8 +405,8 @@ export function getAgentRuntimeStatus(cfg = loadConfig(), liveByAgent = liveMode
     const webBridgeConnected = isWebBridgeReadyForAgent(id);
     let resolvedMode = agent.mode;
     if (resolvedMode === 'auto') {
-      if (hasApiKey) resolvedMode = 'api';
-      else if (cli.available) resolvedMode = 'cli';
+      if (cli.available) resolvedMode = 'cli';
+      else if (hasApiKey) resolvedMode = 'api';
       else if (webBridgeConnected) resolvedMode = 'web';
       else resolvedMode = 'sim';
     }
