@@ -188,6 +188,7 @@ const el = {
   globalSearch: document.getElementById('global-search'),
   searchResults: document.getElementById('search-results'),
   memoryForm: document.getElementById('memory-form'),
+  btnSyncNativeMemory: document.getElementById('btn-sync-native-memory'),
   memoryContentInput: document.getElementById('memory-content-input'),
   memoryCategorySelect: document.getElementById('memory-category-select'),
   memoryScopeSelect: document.getElementById('memory-scope-select'),
@@ -211,6 +212,8 @@ const el = {
   settingRedact: document.getElementById('setting-redact-secrets'),
   settingExportMd: document.getElementById('setting-export-md'),
   settingWorktrees: document.getElementById('setting-worktrees'),
+  settingAutoSyncMem: document.getElementById('setting-auto-sync-mem'),
+  settingVerifyCmd: document.getElementById('setting-verify-cmd'),
   settingUpdateRepo: document.getElementById('setting-update-repo'),
   btnCheckUpdates: document.getElementById('btn-check-updates'),
   btnCopyDiagnostics: document.getElementById('btn-copy-diagnostics'),
@@ -428,11 +431,11 @@ function renderStatus() {
   }
   el.agentStatusList.innerHTML = agents
     .map((a) => {
-      const isLive = a.resolvedMode === 'api' || a.resolvedMode === 'cli';
+      const isLive = a.resolvedMode === 'api' || a.resolvedMode === 'cli' || a.resolvedMode === 'web';
       const badgeClass = isLive ? `live-${a.id}` : '';
       const badgeText = a.resolvedMode === 'sim' ? 'SIM' : a.resolvedMode.toUpperCase();
       return `
-        <div class="agent-status-row" title="${escapeHtml(a.model)}">
+        <div class="agent-status-row" title="${escapeHtml(a.model)}${a.webBridgeConnected ? ' · Live Browser Tab' : ''}">
           <div class="agent-status-left">
             <span class="dot dot-${a.id}"></span>
             <span>${escapeHtml(AGENT_META[a.id].short)}</span>
@@ -442,6 +445,22 @@ function renderStatus() {
       `;
     })
     .join('');
+
+  // Adaptive composer pills: subtly dim unconnected agents while keeping 1-click access
+  document.querySelectorAll('.agent-pill[data-agent]').forEach((btn) => {
+    const id = btn.dataset.agent;
+    if (id === 'auto') return;
+    const rt = state.status.agents?.[id];
+    btn.classList.toggle('offline', Boolean(rt && !rt.live));
+  });
+
+  const liveAgents = agents.filter((a) => a.live);
+  if (el.btnCompare) {
+    el.btnCompare.title =
+      liveAgents.length === 1
+        ? `Single-subscription Compare: 2 variants of ${AGENT_META[liveAgents[0].id].short}`
+        : `Side-by-side Compare (${liveAgents.length || 3} agents)`;
+  }
 
   if (state.status.mcp) {
     el.snippetClaudeCli.textContent = state.status.mcp.claudeCodeCommand;
@@ -526,6 +545,12 @@ function renderTurnElement(turn) {
   const consensusBadge = meta.consensusSynthesis
     ? `<span class="consensus-badge">Consensus</span>`
     : '';
+  const slotBadge = meta.compareSlotLabel
+    ? `<span class="compare-slot-badge">${escapeHtml(meta.compareSlotLabel)}</span>`
+    : '';
+  const verifyBadge = meta.worktreeVerify
+    ? `<span class="verify-badge ${meta.worktreeVerify.ok ? 'pass' : 'fail'}" title="${escapeHtml(meta.worktreeVerify.summary || meta.worktreeVerify.command)}">${meta.worktreeVerify.ok ? 'Verified ✓' : 'Failed ✗'}</span>`
+    : '';
 
   const userThumbs =
     turn.role === 'user' && Array.isArray(meta.attachments) && meta.attachments.length
@@ -583,6 +608,8 @@ function renderTurnElement(turn) {
       <div class="turn-author" data-agent="${escapeHtml(turn.agent)}">
         <span class="dot ${agentInfo.dot}"></span>
         <span>${escapeHtml(agentInfo.short)}</span>
+        ${slotBadge}
+        ${verifyBadge}
         ${consensusBadge}
       </div>
       <div class="turn-meta">
@@ -614,7 +641,35 @@ function renderTurns() {
   }
   starfield.setMode('ambient');
   const frag = document.createDocumentFragment();
-  for (const t of state.turns) {
+  for (let i = 0; i < state.turns.length; i += 1) {
+    const t = state.turns[i];
+    const cmpId = t.role === 'assistant' ? t.metadata?.compareGroupId : null;
+    if (cmpId) {
+      const group = [t];
+      while (
+        i + 1 < state.turns.length &&
+        state.turns[i + 1].role === 'assistant' &&
+        state.turns[i + 1].metadata?.compareGroupId === cmpId
+      ) {
+        i += 1;
+        group.push(state.turns[i]);
+      }
+      if (group.length > 1) {
+        const wrap = document.createElement('div');
+        wrap.className = 'compare-group-wrap';
+        wrap.dataset.compareGroup = cmpId;
+        const grid = document.createElement('div');
+        grid.className = 'compare-grid';
+        for (const gt of group) grid.appendChild(renderTurnElement(gt));
+        wrap.appendChild(grid);
+        const footer = document.createElement('div');
+        footer.className = 'compare-group-footer';
+        footer.innerHTML = `<button type="button" class="continue-chip" data-synth-compare="${escapeHtml(cmpId)}">Synthesize Best of All</button>`;
+        wrap.appendChild(footer);
+        frag.appendChild(wrap);
+        continue;
+      }
+    }
     frag.appendChild(renderTurnElement(t));
   }
   el.chatStream.appendChild(frag);
@@ -632,7 +687,7 @@ function renderMemories() {
       <div class="memory-item" data-memory-id="${m.id}">
         <div class="memory-item-head">
           <div>
-            <span class="tag">${escapeHtml(m.category)}</span>
+            <span class="tag ${m.category === 'rejected' ? 'tag-rejected' : ''}">${escapeHtml(m.category === 'rejected' ? 'dead end' : m.category)}</span>
             <span class="tag">${escapeHtml(m.scope)}</span>
             <span>${escapeHtml(m.source_agent)}</span>
           </div>
@@ -756,7 +811,8 @@ function renderExternalSessions() {
           <span class="tag">${escapeHtml(s.source_platform)}</span>
           <span class="mini-actions">
             <button class="link-btn" data-pull-session="${s.id}" title="Import into current thread">Pull</button>
-            <button class="link-btn" data-continue-session="${s.id}" title="Pull and continue with selected agent">Continue &rarr;</button>
+            <button class="link-btn" data-continue-session="${s.id}" title="Pull and continue with selected agent">Continue</button>
+            <button class="link-btn" data-fanout-session="${s.id}" title="Pull and Compare across connected agents in parallel">Fan-Out</button>
           </span>
         </div>
         <div class="memory-content">${escapeHtml(s.title)}</div>
@@ -817,13 +873,18 @@ async function refreshAll() {
   }
 }
 
-async function sendMessage(rawPrompt, overrideAgents = null) {
+async function sendMessage(rawPrompt, overrideAgents = null, extraBody = {}) {
   if (!state.activeMissionId || state.streaming) return;
   const prompt = rawPrompt.trim();
   if (!prompt) return;
 
+  const liveIds = Object.values(state.status?.agents || {})
+    .filter((a) => a.live)
+    .map((a) => a.id);
+  const isCompareReq = Boolean(extraBody.compare || (state.compareMode && !overrideAgents));
   const agents =
-    overrideAgents || (state.compareMode ? ['claude', 'codex', 'gemini'] : [state.selectedAgent]);
+    overrideAgents ||
+    (isCompareReq ? (liveIds.length ? liveIds : ['claude', 'codex', 'gemini']) : [state.selectedAgent]);
 
   state.streaming = true;
   state.abortController = new AbortController();
@@ -840,7 +901,8 @@ async function sendMessage(rawPrompt, overrideAgents = null) {
       body: JSON.stringify({
         prompt,
         agents,
-        consensus: state.consensusMode && !overrideAgents,
+        compare: isCompareReq,
+        consensus: state.consensusMode && !overrideAgents && !extraBody.compare,
         models: state.selectedModels,
         thinking: state.selectedThinking,
         options: state.agentOptions,
@@ -895,6 +957,10 @@ async function sendMessage(rawPrompt, overrideAgents = null) {
             mode: 'streaming',
             content: '',
             created_at: new Date().toISOString(),
+            metadata: {
+              compareGroupId: payload.compareGroupId || null,
+              compareSlotLabel: payload.compareSlotLabel || null,
+            },
           };
           const node = renderTurnElement(placeholder);
           const bodyEl = node.querySelector('.turn-body');
@@ -904,7 +970,21 @@ async function sendMessage(rawPrompt, overrideAgents = null) {
           bodyEl.parentNode.insertBefore(activityEl, bodyEl);
           const activityLabelEl = activityEl.querySelector('.activity-label');
           bodyEl.classList.add('streaming-cursor');
-          el.chatStream.appendChild(node);
+          if (payload.compareGroupId) {
+            let wrap = el.chatStream.querySelector(`.compare-group-wrap[data-compare-group="${payload.compareGroupId}"]`);
+            if (!wrap) {
+              wrap = document.createElement('div');
+              wrap.className = 'compare-group-wrap';
+              wrap.dataset.compareGroup = payload.compareGroupId;
+              const grid = document.createElement('div');
+              grid.className = 'compare-grid';
+              wrap.appendChild(grid);
+              el.chatStream.appendChild(wrap);
+            }
+            wrap.querySelector('.compare-grid').appendChild(node);
+          } else {
+            el.chatStream.appendChild(node);
+          }
           liveStreams.set(payload.streamId, { node, bodyEl, activityEl, activityLabelEl, text: '' });
           el.chatStream.scrollTop = el.chatStream.scrollHeight;
         } else if (eventName === 'activity') {
@@ -964,8 +1044,10 @@ function openSettingsModal() {
   el.settingRedact.checked = Boolean(cfg.redactSecrets);
   el.settingExportMd.checked = Boolean(cfg.exportMarkdownHandoffs);
   if (el.settingWorktrees) el.settingWorktrees.checked = cfg.useGitWorktreesOnCompare !== false;
+  if (el.settingAutoSyncMem) el.settingAutoSyncMem.checked = Boolean(cfg.autoSyncNativeMemory);
+  if (el.settingVerifyCmd) el.settingVerifyCmd.value = cfg.compareVerifyCommand || '';
   if (el.settingUpdateRepo) el.settingUpdateRepo.value = cfg.updateRepo || '';
-  if (el.settingsVersionLabel) el.settingsVersionLabel.textContent = `v${state.status.version || '0.4.0'}`;
+  if (el.settingsVersionLabel) el.settingsVersionLabel.textContent = `v${state.status.version || '0.5.0'}`;
 
   el.settingsAgentsGrid.innerHTML = ['claude', 'codex', 'gemini']
     .map((id) => {
@@ -992,6 +1074,7 @@ function openSettingsModal() {
                 <option value="auto" ${a.mode === 'auto' ? 'selected' : ''}>Auto</option>
                 <option value="cli" ${a.mode === 'cli' ? 'selected' : ''}>CLI</option>
                 <option value="api" ${a.mode === 'api' ? 'selected' : ''}>API</option>
+                <option value="web" ${a.mode === 'web' ? 'selected' : ''}>Web</option>
                 <option value="sim" ${a.mode === 'sim' ? 'selected' : ''}>Sim</option>
               </select>
             </div>
@@ -1441,7 +1524,29 @@ el.btnHarvest.addEventListener('click', async () => {
 
 el.externalSessionFilter?.addEventListener('input', () => renderExternalSessions());
 
-el.externalSessionList.addEventListener('click', async (e) => {
+  el.externalSessionList.addEventListener('click', async (e) => {
+  const fanBtn = e.target.closest('[data-fanout-session]');
+  if (fanBtn && state.activeMissionId) {
+    try {
+      const { turn } = await api(`/api/external-sessions/${encodeURIComponent(fanBtn.dataset.fanoutSession)}/pull`, {
+        method: 'POST',
+        body: JSON.stringify({ missionId: state.activeMissionId }),
+      });
+      state.turns.push(turn);
+      el.chatStream.appendChild(renderTurnElement(turn));
+      el.chatStream.scrollTop = el.chatStream.scrollHeight;
+      showToast('Fanning out across connected agents...');
+      await sendMessage(
+        'Continue from the imported session context above and deliver the strongest next step.',
+        null,
+        { compare: true }
+      );
+    } catch (err) {
+      showToast(`Fan-out failed: ${err.message}`);
+    }
+    return;
+  }
+
   const contBtn = e.target.closest('[data-continue-session]');
   if (contBtn && state.activeMissionId) {
     try {
@@ -1563,6 +1668,8 @@ el.settingsForm.addEventListener('submit', async (e) => {
       redactSecrets: el.settingRedact.checked,
       exportMarkdownHandoffs: el.settingExportMd.checked,
       useGitWorktreesOnCompare: el.settingWorktrees ? el.settingWorktrees.checked : true,
+      autoSyncNativeMemory: el.settingAutoSyncMem ? el.settingAutoSyncMem.checked : false,
+      compareVerifyCommand: el.settingVerifyCmd ? el.settingVerifyCmd.value.trim() : '',
       updateRepo: el.settingUpdateRepo ? el.settingUpdateRepo.value.trim() : '',
       agents: agentsPatch,
     }),
@@ -1920,6 +2027,22 @@ el.chatStream?.addEventListener('click', async (e) => {
     return;
   }
 
+  const synthBtn = e.target.closest('[data-synth-compare]');
+  if (synthBtn) {
+    const cmpId = synthBtn.dataset.synthCompare;
+    const groupTurns = state.turns.filter((t) => t.metadata?.compareGroupId === cmpId);
+    if (groupTurns.length) {
+      const summary = groupTurns
+        .map((t, idx) => `### Option ${idx + 1} (${t.agent}${t.metadata?.compareSlotLabel ? ` · ${t.metadata.compareSlotLabel}` : ''}):\n${t.content.slice(0, 2600)}`)
+        .join('\n\n');
+      await sendMessage(
+        `Synthesize the strongest unified solution from these compared answers, noting key trade-offs and any dead ends to avoid:\n\n${summary}`,
+        [state.selectedAgent === 'auto' ? 'claude' : state.selectedAgent]
+      );
+    }
+    return;
+  }
+
   const forkBtn = e.target.closest('[data-fork-turn]');
   if (forkBtn && state.activeMissionId) {
     try {
@@ -2101,6 +2224,24 @@ el.updateBanner?.addEventListener('click', async () => {
     }
   } else if (upd.releaseUrl) {
     window.open(upd.releaseUrl, '_blank', 'noopener');
+  }
+});
+
+el.btnSyncNativeMemory?.addEventListener('click', async () => {
+  el.btnSyncNativeMemory.disabled = true;
+  try {
+    const res = await api('/api/memories/sync-native', {
+      method: 'POST',
+      body: JSON.stringify({
+        missionId: state.activeMissionId,
+        workspacePath: state.activeMission?.workspace_path || null,
+      }),
+    });
+    showToast(`Synced ${res.memoriesCount} memories to ${res.syncedCount} native agent file(s)`);
+  } catch (err) {
+    showToast(`Native sync failed: ${err.message}`);
+  } finally {
+    el.btnSyncNativeMemory.disabled = false;
   }
 });
 

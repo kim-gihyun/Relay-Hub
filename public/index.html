@@ -224,11 +224,16 @@
 
       <!-- Memory -->
       <div id="tab-memory" class="inspector-panel active">
+        <div class="sync-block-head">
+          <span class="section-label inline">Shared Vault</span>
+          <button type="button" id="btn-sync-native-memory" class="btn-subtle" title="Sync pinned memories to CLAUDE.md, AGENTS.md & GEMINI.md">Sync Native</button>
+        </div>
         <form id="memory-form" class="memory-add-form">
           <textarea id="memory-content-input" rows="2" placeholder="Add memory..."></textarea>
           <div class="memory-form-row">
             <select id="memory-category-select" aria-label="Category">
               <option value="decision">Decision</option>
+              <option value="rejected">Dead End</option>
               <option value="task">Task</option>
               <option value="fact">Fact</option>
               <option value="preference">Preference</option>
@@ -332,6 +337,13 @@
           <input id="setting-worktrees" type="checkbox" checked />
           <span>Isolate Compare in Git worktrees</span>
         </label>
+        <label class="checkbox-row">
+          <input id="setting-auto-sync-mem" type="checkbox" />
+          <span>Auto-sync pinned memories to <code class="mono">CLAUDE.md</code> / <code class="mono">AGENTS.md</code> / <code class="mono">GEMINI.md</code></span>
+        </label>
+        <div class="settings-update-row" style="margin-top:4px">
+          <input id="setting-verify-cmd" type="text" placeholder="Optional Compare verify command (e.g. npm test)" autocomplete="off" />
+        </div>
       </div>
 
       <div class="playbooks-section">

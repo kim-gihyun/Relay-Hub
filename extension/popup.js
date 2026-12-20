@@ -1,14 +1,30 @@
-const RELAY_BASE = 'http://127.0.0.1:4318';
+const PORTS = [4318, 4319, 4320, 4321, 4322];
+let relayBase = 'http://127.0.0.1:4318';
 const connEl = document.getElementById('conn');
 const selectEl = document.getElementById('mission-select');
 const msgEl = document.getElementById('msg');
 
+async function resolveBase() {
+  for (const p of PORTS) {
+    const base = `http://127.0.0.1:${p}`;
+    try {
+      const r = await fetch(`${base}/api/bridge/status`);
+      if (r.ok) {
+        relayBase = base;
+        return { base, data: await r.json() };
+      }
+    } catch {}
+  }
+  return null;
+}
+
 async function loadStatus() {
   try {
-    const res = await fetch(`${RELAY_BASE}/api/bridge/status`);
-    if (!res.ok) throw new Error('offline');
-    const data = await res.json();
-    connEl.textContent = 'Connected';
+    const found = await resolveBase();
+    if (!found) throw new Error('offline');
+    const data = found.data;
+    const tabs = (data.liveWebTabs || []).map((t) => t.platform).filter((v, i, a) => a.indexOf(v) === i);
+    connEl.textContent = tabs.length ? `Live (${tabs.join(', ')})` : 'Connected';
     connEl.classList.add('ok');
     const saved = await chrome.storage.local.get(['selectedMissionId']);
     selectEl.innerHTML = (data.missions || [])
@@ -33,7 +49,7 @@ document.getElementById('btn-sync').addEventListener('click', async () => {
   if (!tab?.id) return;
   try {
     const extracted = await chrome.tabs.sendMessage(tab.id, { type: 'RELAY_EXTRACT' });
-    const res = await fetch(`${RELAY_BASE}/api/bridge/ingest`, {
+    const res = await fetch(`${relayBase}/api/bridge/ingest`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ ...extracted, missionId: selectEl.value || null }),
@@ -50,7 +66,7 @@ document.getElementById('btn-inject').addEventListener('click', async () => {
   const q = new URLSearchParams({ to: 'web-ai' });
   if (selectEl.value) q.set('missionId', selectEl.value);
   try {
-    const res = await fetch(`${RELAY_BASE}/api/bridge/handoff?${q.toString()}`);
+    const res = await fetch(`${relayBase}/api/bridge/handoff?${q.toString()}`);
     const data = await res.json();
     let injected = false;
     if (tab?.id) {

@@ -14,6 +14,8 @@ import { encryptSecret, decryptSecret } from '../src/crypto-store.mjs';
 import { compareSemver } from '../src/updater.mjs';
 import { detectCrossChatHandoffIntent } from '../src/harvester.mjs';
 import { CONFIG_PATH, DATA_DIR, DEFAULT_CONFIG, loadConfig, saveConfig } from '../src/config.mjs';
+import { upsertManagedBlock, MARKER_START, MARKER_END } from '../src/memory-sync.mjs';
+import { clearWebBridgeState } from '../src/web-bridge.mjs';
 
 function makeTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-test-'));
@@ -219,7 +221,7 @@ test('Phase 1 MCP stdio subprocess responds to initialize and tools/list over st
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-stdio-'));
   try {
     const child = spawn(process.execPath, ['src/mcp-server.mjs'], {
-      cwd: path.resolve('c:/Users/kimgi/Documents/relay-hub'),
+      cwd: path.resolve(import.meta.dirname, '..'),
       env: { ...process.env, RELAY_DATA_DIR: tmpDir },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -444,7 +446,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     });
     assert.equal(localStatus.status, 200);
     const localStatusJson = await localStatus.json();
-    assert.equal(localStatusJson.version, '0.4.1');
+    assert.equal(localStatusJson.version, '0.5.0');
 
     // Web Bridge endpoint still allows ChatGPT/Claude/Gemini web origins
     const bridgeOk = await fetch(`${started.url}/api/bridge/status`, {
@@ -456,7 +458,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     const diagRes = await fetch(`${started.url}/api/diagnostics`);
     assert.equal(diagRes.status, 200);
     const diag = await diagRes.json();
-    assert.equal(diag.version, '0.4.1');
+    assert.equal(diag.version, '0.5.0');
     assert.equal(diag.agents.length, 3);
     assert.ok(Array.isArray(diag.mcpApps));
 
@@ -578,6 +580,158 @@ test('v0.4.1: Natural-language cross-chat handoff pulls existing Antigravity/Cod
       body: JSON.stringify({ agents: { claude: { mode: 'auto' }, codex: { mode: 'auto' }, gemini: { mode: 'auto' } } }),
     });
   } finally {
+    await relay.stop();
+    cleanup();
+  }
+});
+
+test('v0.5.0: Two-Way Web Bridge dispatch (free/paid web tabs), Claude Cowork Fan-Out, Memory Bus & Single-Sub Compare', async () => {
+  clearWebBridgeState();
+
+  // 1. Natural-language Claude Cowork + Fan-Out Compare intent parsing
+  const fanIntent = detectCrossChatHandoffIntent(
+    'from my claude cowork drone anemometer chat, compare with codex and antigravity'
+  );
+  assert.ok(fanIntent);
+  assert.equal(fanIntent.sourcePlatform, 'claude-cowork');
+  assert.equal(fanIntent.wantsFanOutCompare, true);
+  assert.deepEqual(fanIntent.fanOutAgents, ['codex', 'gemini']);
+
+  // 2. Non-destructive managed Memory Bus upsert
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-membus-'));
+  const targetMd = path.join(tmpDir, 'CLAUDE.md');
+  fs.writeFileSync(targetMd, '# My Personal Rules\nAlways keep TypeScript strict.\n', 'utf8');
+  upsertManagedBlock(targetMd, `${MARKER_START}\n## Relay Hub\n- Use SQLite WAL\n${MARKER_END}`);
+  let content1 = fs.readFileSync(targetMd, 'utf8');
+  assert.ok(content1.includes('Always keep TypeScript strict.'));
+  assert.ok(content1.includes('Use SQLite WAL'));
+  // Second update replaces only inside markers and keeps user text intact
+  upsertManagedBlock(targetMd, `${MARKER_START}\n## Relay Hub\n- Updated Decision\n${MARKER_END}`);
+  let content2 = fs.readFileSync(targetMd, 'utf8');
+  assert.ok(content2.includes('Always keep TypeScript strict.'));
+  assert.ok(!content2.includes('Use SQLite WAL'));
+  assert.ok(content2.includes('Updated Decision'));
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+
+  // 3. End-to-end Live Two-Way Web Bridge (e.g. free Gemini web tab!) + Auto-Indexed ChatGPT Web chat + Split Compare
+  const { store, cleanup } = makeTempDb();
+  const relay = createRelayServer({ store, port: 0, host: '127.0.0.1', enableWatcher: false });
+  const { url } = await relay.start();
+
+  try {
+    // Register live open Gemini Web tab heartbeat (simulates free gemini.google.com browser tab)
+    const hb = await fetch(`${url}/api/bridge/heartbeat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ platform: 'gemini', tabId: 'tab_free_gem', title: 'Gemini Free', url: 'https://gemini.google.com/app' }),
+    });
+    assert.equal(hb.status, 200);
+
+    // Passive auto-index of a ChatGPT web chat
+    const idxRes = await fetch(`${url}/api/bridge/index-session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sourcePlatform: 'chatgpt',
+        title: 'Landing Page Copy',
+        url: 'https://chatgpt.com/c/landing-demo',
+        turns: [
+          { role: 'user', content: 'Draft minimalist landing page hero' },
+          { role: 'assistant', content: 'Headline: One memory across every AI.' },
+        ],
+      }),
+    });
+    assert.equal(idxRes.status, 200);
+    const extList = await (await fetch(`${url}/api/external-sessions?q=Landing`)).json();
+    assert.ok(extList.sessions.some((s) => s.source_platform === 'chatgpt-web' && s.title === 'Landing Page Copy'));
+
+    // Set Gemini explicitly to web mode and Claude/Codex to sim mode, then dispatch a real web job!
+    await fetch(`${url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agents: { claude: { mode: 'sim' }, codex: { mode: 'sim' }, gemini: { mode: 'web' } } }),
+    });
+
+    const { mission } = await (
+      await fetch(`${url}/api/missions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Web Bridge Live Dispatch' }),
+      })
+    ).json();
+
+    // Start chat request to Gemini (which queues a live web tab job)
+    const chatPromise = fetch(`${url}/api/missions/${mission.id}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agents: ['gemini'], prompt: 'Summarize the landing page headline.' }),
+    });
+
+    // Simulate Chrome/Edge extension polling & completing the job from the open free Gemini tab
+    let claimed = null;
+    for (let i = 0; i < 20 && !claimed; i += 1) {
+      await new Promise((r) => setTimeout(r, 40));
+      const jr = await (await fetch(`${url}/api/bridge/jobs/next?platform=gemini`)).json();
+      if (jr.job) claimed = jr.job;
+    }
+    assert.ok(claimed, 'Expected open Gemini web tab to claim dispatched job');
+    assert.ok(claimed.prompt.includes('Summarize the landing page headline.'));
+
+    const compRes = await fetch(`${url}/api/bridge/jobs/${claimed.id}/complete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'Decisions:\n- Keep hero headline under 6 words.\n\nRuled Out:\n- Avoid heavy dark gradients.' }),
+    });
+    assert.equal(compRes.status, 200);
+
+    const chatRes = await chatPromise;
+    assert.equal(chatRes.status, 200);
+    await chatRes.text();
+
+    const detail = await (await fetch(`${url}/api/missions/${mission.id}`)).json();
+    const gemTurn = detail.turns.find((t) => t.role === 'assistant' && t.agent === 'gemini');
+    assert.equal(gemTurn.mode, 'web');
+    assert.ok(gemTurn.content.includes('Keep hero headline under 6 words.'));
+    assert.ok(detail.memories.some((m) => m.category === 'rejected' && m.content.includes('Avoid heavy dark gradients')));
+
+    // Verify Adaptive Single-Subscription Compare (only Gemini is live -> spawns 2 side-by-side variants with shared compareGroupId!)
+    const cmpPromise = fetch(`${url}/api/missions/${mission.id}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ compare: true, agents: ['claude', 'codex', 'gemini'], prompt: 'Propose tagline options.' }),
+    });
+
+    let completedCount = 0;
+    for (let i = 0; i < 40 && completedCount < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 40));
+      const jr = await (await fetch(`${url}/api/bridge/jobs/next?platform=gemini`)).json();
+      if (jr.job) {
+        await fetch(`${url}/api/bridge/jobs/${jr.job.id}/complete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: `Variant response #${completedCount + 1}` }),
+        });
+        completedCount += 1;
+      }
+    }
+    assert.equal(completedCount, 2, 'Single-live-agent Compare should dispatch 2 variants');
+    const cmpRes = await cmpPromise;
+    assert.equal(cmpRes.status, 200);
+    await cmpRes.text();
+
+    const afterCmp = await (await fetch(`${url}/api/missions/${mission.id}`)).json();
+    const cmpTurns = afterCmp.turns.filter((t) => t.metadata?.compareGroupId);
+    assert.equal(cmpTurns.length, 2);
+    assert.equal(cmpTurns[0].metadata.compareGroupId, cmpTurns[1].metadata.compareGroupId);
+    assert.ok(cmpTurns[0].metadata.compareSlotLabel);
+
+    await fetch(`${url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agents: { claude: { mode: 'auto' }, codex: { mode: 'auto' }, gemini: { mode: 'auto' } } }),
+    });
+  } finally {
+    clearWebBridgeState();
     await relay.stop();
     cleanup();
   }

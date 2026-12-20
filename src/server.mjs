@@ -45,7 +45,16 @@ import {
   captureWorktreeChanges,
   createAgentWorktree,
   removeAgentWorktree,
+  verifyWorktree,
 } from './worktree.mjs';
+import { syncMemoriesToNativeAgents } from './memory-sync.mjs';
+import {
+  claimNextWebJob,
+  completeWebJob,
+  getLiveWebTabs,
+  recordWebTabHeartbeat,
+  saveWebExternalSession,
+} from './web-bridge.mjs';
 import { scrubSecrets } from './scrubber.mjs';
 import {
   getOnboardingStatus,
@@ -147,6 +156,10 @@ function extractAutoMemories(text) {
     }
     if (/^(?:#{1,4}\s*)?(?:next steps?|open tasks?|todo)\s*:$/i.test(trimmed)) {
       currentCategory = 'task';
+      continue;
+    }
+    if (/^(?:#{1,4}\s*)?(?:ruled out|dead ends?|rejected approaches?|avoid)\s*:$/i.test(trimmed)) {
+      currentCategory = 'rejected';
       continue;
     }
     if (!trimmed || /^#{1,4}\s/.test(trimmed)) {
@@ -325,6 +338,7 @@ export function createRelayServer({
           version: getAppVersion(),
           buildVersion,
           agents: getAgentRuntimeStatus(cfg, liveModels),
+          liveWebTabs: getLiveWebTabs(),
           config: sanitizeConfigForClient(cfg),
           mcp: getMcpInstallSnippets(),
           playbooks: listPlaybooks(),
@@ -482,6 +496,14 @@ export function createRelayServer({
             body.useGitWorktreesOnCompare !== undefined
               ? Boolean(body.useGitWorktreesOnCompare)
               : current.useGitWorktreesOnCompare,
+          autoSyncNativeMemory:
+            body.autoSyncNativeMemory !== undefined
+              ? Boolean(body.autoSyncNativeMemory)
+              : current.autoSyncNativeMemory,
+          compareVerifyCommand:
+            body.compareVerifyCommand !== undefined
+              ? String(body.compareVerifyCommand).trim()
+              : current.compareVerifyCommand,
           agents: nextAgents,
         });
         clearCliCache();
@@ -492,13 +514,14 @@ export function createRelayServer({
         });
       }
 
-      // --- Phase 4: Web Extension Bridge APIs ---
+      // --- Phase 4 & v0.5.0: Live Two-Way Web Extension Bridge APIs ---
       if (pathname === '/api/bridge/status' && req.method === 'GET') {
         const missions = store.listMissions();
         return sendJson(res, 200, {
           ok: true,
           app: 'relay-hub',
-          version: '0.2.0',
+          version: getAppVersion(),
+          liveWebTabs: getLiveWebTabs(),
           activeMission: missions[0] || null,
           missions: missions.slice(0, 15).map((m) => ({
             id: m.id,
@@ -507,6 +530,30 @@ export function createRelayServer({
             turn_count: m.turn_count,
           })),
         });
+      }
+
+      if (pathname === '/api/bridge/heartbeat' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, recordWebTabHeartbeat(body));
+      }
+
+      if (pathname === '/api/bridge/index-session' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const session = saveWebExternalSession(store, body);
+        return sendJson(res, 200, { ok: Boolean(session), session });
+      }
+
+      if (pathname === '/api/bridge/jobs/next' && req.method === 'GET') {
+        const platform = url.searchParams.get('platform') || '';
+        const job = claimNextWebJob(platform);
+        return sendJson(res, 200, { ok: true, job });
+      }
+
+      const bridgeCompleteMatch = pathname.match(/^\/api\/bridge\/jobs\/([^/]+)\/complete$/);
+      if (bridgeCompleteMatch && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = completeWebJob(bridgeCompleteMatch[1], body);
+        return sendJson(res, result.ok ? 200 : 404, result);
       }
 
       if (pathname === '/api/bridge/handoff' && req.method === 'GET') {
@@ -741,13 +788,22 @@ export function createRelayServer({
           routing.mode = 'consensus';
           routing.agents = ['claude', 'codex', 'gemini'];
         }
+        if (body.compare === true) {
+          routing.mode = 'compare';
+        }
 
         // Natural-language cross-chat handoff ("from the antigravity ... chat, continue using claude code fable")
+        // Also supports Fan-Out Compare ("from my claude cowork chat, compare with codex and antigravity")
         const crossChatIntent = detectCrossChatHandoffIntent(prompt);
         let matchedExternalSession = null;
         let matchedExternalContext = '';
         if (crossChatIntent) {
-          if (crossChatIntent.targetAgent && routing.mode === 'single') {
+          if (crossChatIntent.wantsFanOutCompare) {
+            routing.mode = 'compare';
+            if (crossChatIntent.fanOutAgents?.length) {
+              routing.agents = crossChatIntent.fanOutAgents;
+            }
+          } else if (crossChatIntent.targetAgent && routing.mode === 'single') {
             routing.agents = [crossChatIntent.targetAgent];
           }
           if (crossChatIntent.targetModel) {
@@ -885,11 +941,16 @@ export function createRelayServer({
             handoffTokens: compiled.approxTokens,
             isolatedWorktree: Boolean(tempWorktree),
             stageLabel: extraMeta.stageLabel || null,
+            compareGroupId: extraMeta.compareGroupId || null,
+            compareSlotLabel: extraMeta.compareSlotLabel || null,
           });
 
           try {
             const targetModel =
-              modelOverrides[agentId] || (routing.agents.length === 1 ? singleModelOverride : null) || null;
+              extraMeta.modelOverride ||
+              modelOverrides[agentId] ||
+              (routing.agents.length === 1 ? singleModelOverride : null) ||
+              null;
             const targetThinking =
               thinkingOverrides[agentId] || (routing.agents.length === 1 ? singleThinkingOverride : null) || null;
             const targetOptions = optionsOverrides[agentId] || null;
@@ -914,9 +975,16 @@ export function createRelayServer({
             });
 
             let worktreeChanges = null;
+            let worktreeVerify = null;
             if (tempWorktree) {
               const captured = captureWorktreeChanges(tempWorktree);
-              if (captured.hasChanges) worktreeChanges = captured;
+              if (captured.hasChanges) {
+                worktreeChanges = captured;
+                if (cfg.compareVerifyCommand) {
+                  sendSse(res, 'activity', { streamId, agent: agentId, label: `Verifying (${cfg.compareVerifyCommand})...` });
+                  worktreeVerify = verifyWorktree(tempWorktree, cfg.compareVerifyCommand);
+                }
+              }
               removeAgentWorktree(freshMission.workspace_path, tempWorktree);
             }
 
@@ -935,6 +1003,9 @@ export function createRelayServer({
                 attachedFiles,
                 worktreePatch: worktreeChanges?.patch || null,
                 worktreeStat: worktreeChanges?.stat || null,
+                worktreeVerify,
+                compareGroupId: extraMeta.compareGroupId || null,
+                compareSlotLabel: extraMeta.compareSlotLabel || null,
                 consensusSynthesis: Boolean(extraMeta.consensusSynthesis),
               },
             });
@@ -954,7 +1025,7 @@ export function createRelayServer({
                     category: m.category,
                     content: m.content,
                     sourceAgent: agentId,
-                    pinned: m.category === 'decision',
+                    pinned: m.category === 'decision' || m.category === 'rejected',
                   })
                 );
               }
@@ -962,6 +1033,9 @@ export function createRelayServer({
 
             if (cfg.exportMarkdownHandoffs) {
               exportWorkspaceContextFiles(store, store.getMission(missionId));
+            }
+            if (cfg.autoSyncNativeMemory && savedMems.length > 0) {
+              syncMemoriesToNativeAgents(store, { missionId, workspacePath: freshMission.workspace_path });
             }
 
             sendSse(res, 'agent_done', {
@@ -1003,12 +1077,20 @@ export function createRelayServer({
           }
         };
 
+        const basePrompt = matchedExternalContext
+          ? `${matchedExternalContext}\n\n---\nUser request: ${routing.cleanPrompt}`
+          : routing.cleanPrompt;
+
         if (routing.mode === 'consensus' && routing.agents.length > 1) {
+          const liveConsensus = routing.agents.filter((ag) => runtimeStatuses[ag]?.live);
+          const consensusAgents = liveConsensus.length >= 2 ? liveConsensus : routing.agents;
+          const compareGroupId = `cmp_${Date.now()}`;
           const drafts = await Promise.all(
-            routing.agents.map((ag, idx) =>
-              runSingleStep(ag, routing.cleanPrompt, idx, routing.agents.length + 1, false, {
+            consensusAgents.map((ag, idx) =>
+              runSingleStep(ag, basePrompt, idx, consensusAgents.length + 1, false, {
                 skipHandoffCard: true,
                 stageLabel: 'Debate Draft',
+                compareGroupId,
               })
             )
           );
@@ -1027,18 +1109,75 @@ export function createRelayServer({
             `## Your Task`,
             `1. Produce **one unified, authoritative best answer** combining the strongest insights from all agents.`,
             `2. Include a concise **Where They Disagreed** section noting any conflicting assumptions, bugs caught by one agent, or trade-offs.`,
-            `3. List final actionable takeaways under **Decisions:** or **Next Steps:**.`,
+            `3. List final actionable takeaways under **Decisions:**, **Ruled Out:**, or **Next Steps:**.`,
           ].join('\n');
 
-          await runSingleStep(synthAgent, synthPrompt, routing.agents.length, routing.agents.length + 1, false, {
+          await runSingleStep(synthAgent, synthPrompt, consensusAgents.length, consensusAgents.length + 1, false, {
             turnMode: 'consensus',
             consensusSynthesis: true,
             stageLabel: 'Consensus Synthesis',
           });
-        } else if (routing.mode === 'compare' && routing.agents.length > 1) {
+        } else if (routing.mode === 'compare') {
+          const compareGroupId = `cmp_${Date.now()}`;
+          const liveAgents = routing.agents.filter((ag) => runtimeStatuses[ag]?.live);
+          const allLiveInSystem = AGENT_IDS.filter((ag) => runtimeStatuses[ag]?.live);
+
+          // Adaptive Compare:
+          // - 2 or 3 live agents -> side-by-side compare across ONLY connected agents (CLI / API / Web Bridge)
+          // - 1 live agent (single-subscription user!) -> 2-variant Model-vs-Model & Angle-vs-Angle compare
+          // - 0 live agents (offline/test sim) -> run requested agents in sim mode
+          let slots = [];
+          if (liveAgents.length >= 2) {
+            slots = liveAgents.map((ag) => ({
+              agentId: ag,
+              prompt: basePrompt,
+              modelOverride: null,
+              slotLabel: null,
+            }));
+          } else if (liveAgents.length === 1 || (routing.agents.length === 1 && allLiveInSystem.length === 1)) {
+            const solo = liveAgents[0] || allLiveInSystem[0] || routing.agents[0];
+            const primaryModel = modelOverrides[solo] || cfg.agents[solo]?.model || '';
+            const altMap = {
+              claude: primaryModel === 'claude-fable-5-2' ? 'claude-opus-5-5' : 'claude-fable-5-2',
+              codex: primaryModel === 'gpt-6.2-sol' ? 'gpt-6.3-astra' : 'gpt-6.2-sol',
+              gemini: primaryModel === 'gemini-4-carbon' ? 'gemini-4-neon' : 'gemini-4-carbon',
+            };
+            const secondaryModel = altMap[solo] || primaryModel;
+            slots = [
+              {
+                agentId: solo,
+                modelOverride: primaryModel,
+                slotLabel: `${primaryModel} · Minimal`,
+                prompt: `[Variant A — Minimal, Low-Risk Approach]\nPrioritize the cleanest, smallest, safest solution.\n\n${basePrompt}`,
+              },
+              {
+                agentId: solo,
+                modelOverride: secondaryModel,
+                slotLabel: `${secondaryModel} · Architectural`,
+                prompt: `[Variant B — Thorough Architectural Approach]\nPrioritize extensibility, edge-case hardening, and deep review.\n\n${basePrompt}`,
+              },
+            ];
+          } else {
+            const fallbackAgents = routing.agents.length > 1 ? routing.agents : [routing.agents[0], routing.agents[0]];
+            slots = fallbackAgents.map((ag, idx) => ({
+              agentId: ag,
+              prompt:
+                fallbackAgents[0] === fallbackAgents[1]
+                  ? `[Variant ${idx === 0 ? 'A · Minimal' : 'B · Architectural'}]\n${basePrompt}`
+                  : basePrompt,
+              modelOverride: null,
+              slotLabel: fallbackAgents[0] === fallbackAgents[1] ? `Variant ${idx === 0 ? 'A' : 'B'}` : null,
+            }));
+          }
+
           await Promise.all(
-            routing.agents.map((ag, idx) =>
-              runSingleStep(ag, routing.cleanPrompt, idx, routing.agents.length, true)
+            slots.map((slot, idx) =>
+              runSingleStep(slot.agentId, slot.prompt, idx, slots.length, true, {
+                skipHandoffCard: true,
+                compareGroupId,
+                compareSlotLabel: slot.slotLabel,
+                modelOverride: slot.modelOverride,
+              })
             )
           );
         } else if (routing.mode === 'chain') {
@@ -1046,15 +1185,12 @@ export function createRelayServer({
             const ag = routing.agents[i];
             const stepPrompt =
               i === 0
-                ? routing.cleanPrompt
+                ? basePrompt
                 : `Continue from the previous agent (${routing.agents[i - 1]}) on the user's request: "${routing.cleanPrompt}". Build directly on their output without repeating completed work.`;
             await runSingleStep(ag, stepPrompt, i, routing.agents.length, false);
           }
         } else {
-          const effectivePrompt = matchedExternalContext
-            ? `${matchedExternalContext}\n\n---\nUser continuation request: ${routing.cleanPrompt}`
-            : routing.cleanPrompt;
-          await runSingleStep(routing.agents[0], effectivePrompt, 0, 1, false);
+          await runSingleStep(routing.agents[0], basePrompt, 0, 1, false);
         }
 
         sendSse(res, 'done', { mission: store.getMission(missionId) });
@@ -1062,7 +1198,18 @@ export function createRelayServer({
         return;
       }
 
-      // Memories
+      // Memories & Bidirectional Native Memory Bus
+      if (pathname === '/api/memories/sync-native' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const missionId = body.missionId || null;
+        const mission = missionId ? store.getMission(missionId) : null;
+        const resSync = syncMemoriesToNativeAgents(store, {
+          missionId,
+          workspacePath: body.workspacePath || mission?.workspace_path || null,
+        });
+        return sendJson(res, 200, resSync);
+      }
+
       if (pathname === '/api/memories' && req.method === 'GET') {
         const missionId = url.searchParams.get('missionId') || null;
         const category = url.searchParams.get('category') || null;

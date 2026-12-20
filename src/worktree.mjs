@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 
 function git(cwd, args, input = undefined) {
   return execFileSync('git', args, {
@@ -76,4 +76,36 @@ export function applyPatchToWorkspace(workspacePath, patchText) {
   }
   git(workspacePath, ['apply', '--whitespace=nowarn', '-'], `${patchText.trimEnd()}\n`);
   return { applied: true };
+}
+
+export function verifyWorktree(worktreePath, command, timeoutMs = 45000) {
+  const cmd = String(command || '').trim();
+  if (!cmd || !worktreePath || !fs.existsSync(worktreePath)) return null;
+  const startedAt = Date.now();
+  try {
+    const out = execSync(cmd, {
+      cwd: worktreePath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: timeoutMs,
+    });
+    const tail = String(out || '').trim().split(/\r?\n/).slice(-4).join('\n');
+    return {
+      ok: true,
+      exitCode: 0,
+      command: cmd,
+      durationMs: Date.now() - startedAt,
+      summary: tail.slice(0, 320),
+    };
+  } catch (err) {
+    const combined = `${err.stdout || ''}\n${err.stderr || ''}`.trim();
+    const tail = combined.split(/\r?\n/).slice(-5).join('\n');
+    return {
+      ok: false,
+      exitCode: typeof err.status === 'number' ? err.status : 1,
+      command: cmd,
+      durationMs: Date.now() - startedAt,
+      summary: (tail || err.message || 'Verification failed').slice(0, 320),
+    };
+  }
 }

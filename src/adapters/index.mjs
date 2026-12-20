@@ -2,17 +2,19 @@ import { detectCli } from '../config.mjs';
 import { runAnthropicApi, runGeminiApi, runOpenAiApi } from './api-adapters.mjs';
 import { runClaudeCli, runCodexCli, runGeminiCli } from './cli-adapters.mjs';
 import { runSimulatedAgent } from './sim-adapter.mjs';
+import { enqueueWebJob, isWebBridgeReadyForAgent } from '../web-bridge.mjs';
 
 const BASE_SYSTEM_PROMPT = `You are participating in Relay Hub, a unified workspace where Claude/Claude Code, ChatGPT/Codex, and Gemini/Antigravity collaborate on shared missions.
-Always honor the provided Handoff Context, build directly on prior agents' work instead of starting over, and clearly highlight key outcomes under "Decisions:" or "Next Steps:" when appropriate.`;
+Always honor the provided Handoff Context, build directly on prior agents' work instead of starting over, and clearly highlight key outcomes under "Decisions:", "Ruled Out:", or "Next Steps:" when appropriate.`;
 
-export function resolveAgentMode(agentCfg) {
+export function resolveAgentMode(agentCfg, agentId = null) {
   if (agentCfg.mode && agentCfg.mode !== 'auto') {
     return agentCfg.mode;
   }
   if (agentCfg.apiKey) return 'api';
   const cli = detectCli(agentCfg.cliCommand);
   if (cli.available) return 'cli';
+  if (agentId && isWebBridgeReadyForAgent(agentId)) return 'web';
   return 'sim';
 }
 
@@ -30,7 +32,7 @@ export function chooseSmartAgent(prompt, runtimeStatuses) {
 
   for (const id of preferredOrder) {
     const st = runtimeStatuses?.[id];
-    if (st && (st.resolvedMode === 'api' || st.resolvedMode === 'cli')) {
+    if (st && (st.resolvedMode === 'api' || st.resolvedMode === 'cli' || st.resolvedMode === 'web')) {
       return id;
     }
   }
@@ -61,13 +63,24 @@ export async function executeAgentTurn({
   const chosenThinking = chosenOptions.ultraCode
     ? 'max'
     : thinkingOverride || agentCfg.thinking || 'high';
-  const mode = resolveAgentMode(agentCfg);
+  const mode = resolveAgentMode(agentCfg, agentId);
 
   const finalize = (res) => ({
     ...res,
     durationMs: Date.now() - startedAt,
     approxOutputTokens: Math.max(1, Math.ceil(String(res.text || '').length / 4)),
   });
+
+  if (mode === 'web') {
+    const webRes = await enqueueWebJob({
+      agentId,
+      prompt: compiledPrompt,
+      signal,
+      onActivity,
+    });
+    if (webRes.text) onChunk?.(webRes.text);
+    return finalize(webRes);
+  }
 
   if (mode === 'sim') {
     return finalize(

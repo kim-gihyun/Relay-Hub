@@ -13,7 +13,7 @@ Zero external npm dependencies required — runs directly on **Node.js 24+** usi
 Double-click **`dist\RelayHub-Setup.exe`** (also copied to `Downloads\RelayHub-Setup.exe`):
 
 - Installs **Relay Hub** to `%LOCALAPPDATA%\RelayHub\RelayHub.exe` and registers it in Windows **Installed Apps** (with clean uninstaller).
-- Creates **Start Menu** and **Desktop** shortcuts (`Relay Hub`) with the custom orbital icon—right-click either shortcut → **Pin to taskbar** to launch it anytime from your taskbar.
+- Creates a **Start Menu** shortcut (`Relay Hub`, keeping your Desktop clean) with the custom orbital icon—search **Relay Hub** in Start → right-click → **Pin to taskbar**.
 - Preserves your SQLite chats, memories, and API keys safely in `%LOCALAPPDATA%\RelayHub\data` across upgrades.
 - Automatically runs `register-mcp` so Claude Code, Claude Desktop, Codex, Antigravity, Gemini CLI, and Cursor stay connected to the same database.
 - Includes the **Phase 4 Browser Extension** (`extension/`) for syncing & injecting handoffs with `chatgpt.com`, `claude.ai`, and `gemini.google.com`.
@@ -21,14 +21,14 @@ Double-click **`dist\RelayHub-Setup.exe`** (also copied to `Downloads\RelayHub-S
 Rebuild both `dist\RelayHub.exe` and `dist\RelayHub-Setup.exe` anytime:
 
 ```powershell
-cd c:\Users\kimgi\Documents\relay-hub
+cd relay-hub
 npm run build:exe
 ```
 
 ### Option 2: Run Directly in Terminal
 
 ```powershell
-cd c:\Users\kimgi\Documents\relay-hub
+cd relay-hub
 npm start
 ```
 

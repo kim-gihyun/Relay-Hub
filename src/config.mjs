@@ -4,6 +4,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { decryptSecret, encryptSecret } from './crypto-store.mjs';
+import { isWebBridgeReadyForAgent } from './web-bridge.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
@@ -239,6 +240,8 @@ export const DEFAULT_CONFIG = {
   exportMarkdownHandoffs: true,
   autoHarvestIntervalSec: 30,
   useGitWorktreesOnCompare: true,
+  autoSyncNativeMemory: false,
+  compareVerifyCommand: '',
   agents: {
     claude: {
       label: 'Claude / Claude Code',
@@ -409,10 +412,12 @@ export function getAgentRuntimeStatus(cfg = loadConfig(), liveByAgent = liveMode
   for (const [id, agent] of Object.entries(cfg.agents)) {
     const cli = detectCli(agent.cliCommand);
     const hasApiKey = Boolean(agent.apiKey);
+    const webBridgeConnected = isWebBridgeReadyForAgent(id);
     let resolvedMode = agent.mode;
     if (resolvedMode === 'auto') {
       if (hasApiKey) resolvedMode = 'api';
       else if (cli.available) resolvedMode = 'cli';
+      else if (webBridgeConnected) resolvedMode = 'web';
       else resolvedMode = 'sim';
     }
 
@@ -450,9 +455,11 @@ export function getAgentRuntimeStatus(cfg = loadConfig(), liveByAgent = liveMode
       permissionModes: PERMISSION_MODES,
       configuredMode: agent.mode,
       resolvedMode,
+      live: resolvedMode !== 'sim',
       cliAvailable: cli.available,
       cliPath: cli.path,
       hasApiKey,
+      webBridgeConnected,
     };
   }
   return result;

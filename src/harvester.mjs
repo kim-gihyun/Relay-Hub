@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { openDb } from './db.mjs';
 import { scrubSecrets } from './scrubber.mjs';
+import { DATA_DIR } from './config.mjs';
 
 function safeStat(p) {
   try {
@@ -493,6 +494,131 @@ function scanGeminiCliSessions(store) {
   return count;
 }
 
+function scanClaudeCoworkSessions(store) {
+  const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const base = path.join(appData, 'Claude', 'local-agent-mode-sessions');
+  if (!fs.existsSync(base)) return 0;
+
+  let count = 0;
+  const metaFiles = [];
+  function walk(dir, depth) {
+    if (depth > 3 || metaFiles.length > 60) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory() && !entry.name.startsWith('local_') && entry.name !== '.project-cache') {
+        walk(full, depth + 1);
+      } else if (entry.isFile() && /^local_.*\.json$/i.test(entry.name)) {
+        const st = safeStat(full);
+        if (st) metaFiles.push({ full, dir, name: entry.name, mtimeMs: st.mtimeMs });
+      }
+    }
+  }
+  walk(base, 0);
+
+  for (const meta of metaFiles.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 35)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(meta.full, 'utf8'));
+      const sessionId = parsed.sessionId || meta.name.replace(/\.json$/i, '');
+      const sessionDir = path.join(meta.dir, sessionId);
+
+      // Locate underlying Claude Cowork .jsonl transcript
+      let rawPath = '';
+      const projectsDir = path.join(sessionDir, '.claude', 'projects');
+      if (fs.existsSync(projectsDir)) {
+        try {
+          for (const sub of fs.readdirSync(projectsDir)) {
+            const subPath = path.join(projectsDir, sub);
+            if (!safeStat(subPath)?.isDirectory()) continue;
+            const jsonl = fs.readdirSync(subPath).find((f) => f.endsWith('.jsonl'));
+            if (jsonl) {
+              rawPath = path.join(subPath, jsonl);
+              break;
+            }
+          }
+        } catch {}
+      }
+      if (!rawPath && fs.existsSync(path.join(sessionDir, 'audit.jsonl'))) {
+        rawPath = path.join(sessionDir, 'audit.jsonl');
+      }
+
+      const title = String(parsed.title || parsed.initialMessage || `Claude Cowork ${sessionId.slice(0, 12)}`)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 96);
+      const snippet = scrubSecrets(
+        String(parsed.initialMessage || parsed.title || 'Claude Cowork session')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 260)
+      ).text;
+      const lastAt = parsed.lastActivityAt
+        ? new Date(parsed.lastActivityAt).toISOString()
+        : new Date(meta.mtimeMs).toISOString();
+
+      store.upsertExternalSession({
+        sourcePlatform: 'claude-cowork',
+        externalId: sessionId,
+        title,
+        workspacePath: parsed.cwd || '',
+        snippet,
+        rawPath,
+        turnCount: 1,
+        lastActivityAt: lastAt,
+      });
+      count += 1;
+    } catch {
+      // skip unreadable cowork metadata
+    }
+  }
+  return count;
+}
+
+function scanWebBridgeSessions(store) {
+  const webDir = path.join(DATA_DIR, 'web-sessions');
+  if (!fs.existsSync(webDir)) return 0;
+  let count = 0;
+  try {
+    const files = fs
+      .readdirSync(webDir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => {
+        const full = path.join(webDir, f);
+        const st = safeStat(full);
+        return st ? { full, name: f, mtimeMs: st.mtimeMs } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, 40);
+
+    for (const file of files) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file.full, 'utf8'));
+        const msgs = Array.isArray(parsed.messages) ? parsed.messages : [];
+        if (!msgs.length) continue;
+        const last = msgs[msgs.length - 1];
+        store.upsertExternalSession({
+          sourcePlatform: parsed.sourcePlatform || 'web',
+          externalId: file.name.replace(/\.json$/i, ''),
+          title: String(parsed.title || file.name).slice(0, 96),
+          workspacePath: parsed.url || '',
+          snippet: scrubSecrets(String(last.content || '').replace(/\s+/g, ' ').trim().slice(0, 260)).text,
+          rawPath: file.full,
+          turnCount: msgs.length,
+          lastActivityAt: parsed.updatedAt || new Date(file.mtimeMs).toISOString(),
+        });
+        count += 1;
+      } catch {}
+    }
+  } catch {}
+  return count;
+}
+
 /**
  * Reads concise, secret-scrubbed digests of each agent's native persistent memory files
  * (Claude Code CLAUDE.md + project memories, Codex MEMORY.md + AGENTS.md, Gemini GEMINI.md).
@@ -545,21 +671,48 @@ export function readNativeAgentMemories({ maxPerSource = 1400 } = {}) {
   // Gemini / Antigravity native memory
   addFile('gemini', 'GEMINI.md', path.join(home, '.gemini', 'GEMINI.md'));
 
+  // Claude Cowork project cache memories
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const coworkBase = path.join(appData, 'Claude', 'local-agent-mode-sessions');
+  if (fs.existsSync(coworkBase)) {
+    try {
+      const foundMem = [];
+      const walkMem = (dir, depth) => {
+        if (depth > 4 || foundMem.length >= 4) return;
+        for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, e.name);
+          if (e.isDirectory() && !e.name.startsWith('local_')) walkMem(full, depth + 1);
+          else if (e.isFile() && e.name === 'memory.md' && dir.includes('.project-cache')) {
+            foundMem.push(full);
+          }
+        }
+      };
+      walkMem(coworkBase, 0);
+      foundMem.forEach((p, idx) => addFile('claude', `Claude Cowork Memory #${idx + 1}`, p));
+    } catch {
+      // ignore
+    }
+  }
+
   return items;
 }
 
 export function harvestExternalSessions(store) {
   const claudeCount = scanClaudeCodeSessions(store);
+  const claudeCoworkCount = scanClaudeCoworkSessions(store);
   const codexCount = scanCodexSessions(store);
   const antigravityCount = scanAntigravitySessions(store);
   const geminiCliCount = scanGeminiCliSessions(store);
+  const webBridgeCount = scanWebBridgeSessions(store);
   return {
     claudeCode: claudeCount,
+    claudeCowork: claudeCoworkCount,
     codex: codexCount,
     antigravity: antigravityCount,
     geminiCli: geminiCliCount,
-    total: claudeCount + codexCount + antigravityCount + geminiCliCount,
-    sessions: store.listExternalSessions(60),
+    webBridge: webBridgeCount,
+    total: claudeCount + claudeCoworkCount + codexCount + antigravityCount + geminiCliCount + webBridgeCount,
+    sessions: store.listExternalSessions(80),
   };
 }
 
@@ -690,9 +843,13 @@ const MODEL_HINTS = [
 
 function normalizeSourcePlatform(text) {
   const low = String(text || '').toLowerCase();
+  if (/cowork|claude\s+work/.test(low)) return 'claude-cowork';
+  if (/claude[\s.-]*web|claude\.ai/.test(low)) return 'claude-web';
+  if (/chatgpt/.test(low)) return 'chatgpt-web';
+  if (/gemini[\s.-]*web/.test(low)) return 'gemini-web';
   if (/antigravity/.test(low)) return 'antigravity';
   if (/claude/.test(low)) return 'claude-code';
-  if (/codex|chatgpt/.test(low)) return 'codex';
+  if (/codex/.test(low)) return 'codex';
   if (/gemini/.test(low)) return 'gemini-cli';
   return null;
 }
@@ -700,26 +857,25 @@ function normalizeSourcePlatform(text) {
 /**
  * Detects natural-language cross-chat handoff prompts such as:
  *   "from the antigravity multiagent ai platform chat, continue using claude code fable"
+ *   "from my claude cowork drone chat, compare with codex and antigravity"
  *   "/continue antigravity multiagent"
  */
 export function detectCrossChatHandoffIntent(rawPrompt) {
   const prompt = String(rawPrompt || '').trim();
   if (!prompt) return null;
 
-  // Explicit /continue <query>
   const slashContinue = prompt.match(/^\/continue\s+([\s\S]+)$/i);
   const naturalMatch =
     !slashContinue &&
-    /(?:^|\b)(?:from\s+(?:the\s+|my\s+)?[\w\s-]{2,70}?(?:chat|session|conversation|thread)|(?:continue|resume|pick\s+up)\s+(?:from|where)\b)/i.test(
+    /(?:^|\b)(?:from\s+(?:the\s+|my\s+)?[\w\s.-]{2,80}?(?:chat|session|conversation|thread)|(?:continue|resume|pick\s+up|compare)\s+(?:from|where)\b)/i.test(
       prompt
     );
 
   if (!slashContinue && !naturalMatch) return null;
 
-  // Split into source reference part vs target instruction part if "continue using/with ..." appears
   let sourceSegment = slashContinue ? slashContinue[1] : prompt;
   let targetSegment = '';
-  const continueSplit = sourceSegment.match(/\b(?:continue|resume|switch|hand\s*off)\b([\s\S]*)$/i);
+  const continueSplit = sourceSegment.match(/\b(?:continue|resume|switch|hand\s*off|compare|run\s+both|fan\s*out)\b([\s\S]*)$/i);
   if (continueSplit && !slashContinue) {
     const idx = continueSplit.index;
     if (idx > 6) {
@@ -732,14 +888,24 @@ export function detectCrossChatHandoffIntent(rawPrompt) {
 
   const sourcePlatform = normalizeSourcePlatform(sourceSegment);
 
-  // Detect target agent & model from the target clause (e.g. "continue using claude code fable")
+  // Detect fan-out / parallel compare intent across multiple targets
+  const wantsCompare = /\b(compare|both|parallel|fan\s*out|side\s*by\s*side|same\s*time)\b/i.test(targetSegment || prompt);
+  const mentionedTargets = [];
+  const inspectTargets = targetSegment || '';
+  if (/\bclaude\b|\bfable\b|\bopus\b|\bsonnet\b|\bhaiku\b/i.test(inspectTargets)) mentionedTargets.push('claude');
+  if (/\bcodex\b|\bchatgpt\b|\bastra\b|\bsol\b|\bterra\b/i.test(inspectTargets)) mentionedTargets.push('codex');
+  if (/\bgemini\b|\bantigravity\b|\bneon\b|\bcarbon\b|\bhydrogen\b/i.test(inspectTargets)) mentionedTargets.push('gemini');
+
+  const fanOutAgents =
+    wantsCompare || mentionedTargets.length >= 2 ? (mentionedTargets.length >= 2 ? mentionedTargets : null) : null;
+
   let targetAgent = null;
   let targetModel = null;
   const targetClause = targetSegment || prompt;
-  const targetClauseMatch = targetClause.match(/\b(?:using|with|in|to|via)\s+([a-z0-9._\s-]{2,40})/i);
+  const targetClauseMatch = targetClause.match(/\b(?:using|with|in|to|via)\s+([a-z0-9._\s-]{2,48})/i);
   const inspectForTarget = targetClauseMatch ? targetClauseMatch[1] : targetSegment;
 
-  if (inspectForTarget) {
+  if (inspectForTarget && !fanOutAgents) {
     for (const hint of MODEL_HINTS) {
       if (hint.re.test(inspectForTarget)) {
         targetAgent = hint.agent;
@@ -758,7 +924,7 @@ export function detectCrossChatHandoffIntent(rawPrompt) {
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w) && w !== 'cowork' && w !== 'work' && w !== 'web');
 
   return {
     sourcePlatform,
@@ -766,6 +932,8 @@ export function detectCrossChatHandoffIntent(rawPrompt) {
     rawQuery: tokens.join(' '),
     targetAgent,
     targetModel,
+    wantsFanOutCompare: Boolean(wantsCompare || fanOutAgents),
+    fanOutAgents,
   };
 }
 
@@ -836,9 +1004,11 @@ if (isMain) {
     JSON.stringify(
       {
         claudeCode: res.claudeCode,
+        claudeCowork: res.claudeCowork,
         codex: res.codex,
         antigravity: res.antigravity,
         geminiCli: res.geminiCli,
+        webBridge: res.webBridge,
         total: res.total,
       },
       null,

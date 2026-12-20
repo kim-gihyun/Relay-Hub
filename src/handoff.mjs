@@ -34,6 +34,11 @@ export function compileHandoffPacket(
     .slice(0, 10)
     .map((m) => `[${m.source_agent}] ${m.content}`);
 
+  const ruledOut = memories
+    .filter((m) => m.category === 'rejected')
+    .slice(0, 8)
+    .map((m) => `[${m.source_agent}] ${m.content}`);
+
   const openTasks = memories
     .filter((m) => m.category === 'task')
     .slice(0, 10)
@@ -93,6 +98,7 @@ export function compileHandoffPacket(
     generated_at: new Date().toISOString(),
     summary,
     pinned_decisions: decisions,
+    ruled_out_approaches: ruledOut,
     open_tasks: openTasks,
     constraints_and_preferences: constraints,
     known_facts: facts,
@@ -150,6 +156,10 @@ export function formatHandoffPrompt(packet, userPrompt) {
     lines.push('', '## Pinned Decisions & Shared Memory');
     for (const d of packet.pinned_decisions) lines.push(`- ${d}`);
   }
+  if (packet.ruled_out_approaches?.length) {
+    lines.push('', '## Ruled Out / Dead Ends (Do Not Repeat)');
+    for (const r of packet.ruled_out_approaches) lines.push(`- ${r}`);
+  }
   if (packet.open_tasks?.length) {
     lines.push('', '## Open Tasks');
     for (const t of packet.open_tasks) lines.push(`- [ ] ${t}`);
@@ -197,7 +207,7 @@ export function formatHandoffPrompt(packet, userPrompt) {
   lines.push(
     '',
     '## Instructions for Continuity',
-    'Continue seamlessly from where the previous agent left off. Do not repeat completed work. Keep your answer direct and actionable. If you make a major architectural decision or identify next steps, clearly label them under "Decisions:" or "Next Steps:" so Relay can persist them to shared memory.',
+    'Continue seamlessly from where the previous agent left off. Do not repeat completed work or ruled-out dead ends. Keep your answer direct and actionable. Label key outcomes under "Decisions:", "Ruled Out:", or "Next Steps:" so Relay can persist them to shared memory.',
     '',
     '---',
     `## Current User Request`,
