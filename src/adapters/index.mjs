@@ -179,6 +179,7 @@ export async function executeAgentTurn({
             systemPrompt: BASE_SYSTEM_PROMPT,
             prompt: compiledPrompt,
             onChunk,
+            onActivity,
             signal,
           })
         );
@@ -207,6 +208,7 @@ export async function executeAgentTurn({
             systemPrompt: BASE_SYSTEM_PROMPT,
             prompt: compiledPrompt,
             onChunk,
+            onActivity,
             signal,
           })
         );

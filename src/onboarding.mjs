@@ -142,8 +142,9 @@ function checkCliAuthHints(agentId, force = false) {
   if (agentId === 'gemini') {
     const p1 = path.join(home, '.gemini', 'oauth_creds.json');
     const p2 = path.join(home, '.gemini', 'google_accounts.json');
-    if (fs.existsSync(p1) || fs.existsSync(p2)) {
-      return { signedIn: true, source: 'Gemini CLI OAuth' };
+    const hasGcpProject = Boolean(process.env.GOOGLE_CLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT_ID);
+    if ((fs.existsSync(p1) || fs.existsSync(p2)) && hasGcpProject) {
+      return { signedIn: true, source: 'Gemini CLI (GCP)' };
     }
     return { signedIn: false, source: null };
   }

@@ -8,11 +8,37 @@ export function escapeHtml(str) {
 }
 
 function renderInline(raw) {
-  let out = escapeHtml(raw);
-  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  // Protect inline code spans before bold/italic/link transforms so `*` inside code is never mangled
+  const codeSpans = [];
+  const withPlaceholders = String(raw || '').replace(/`([^`]+)`/g, (_m, code) => {
+    const idx = codeSpans.push(`<code>${escapeHtml(code)}</code>`) - 1;
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  let out = escapeHtml(withPlaceholders);
+  // Safe http/https Markdown links
+  out = out.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener">$1</a>'
+  );
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codeSpans[Number(idx)] || '');
   return out;
+}
+
+function splitTableRow(line) {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+}
+
+function isTableSeparator(line) {
+  const t = String(line || '').trim();
+  return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(t);
 }
 
 export function renderMarkdown(md) {
@@ -58,6 +84,26 @@ export function renderMarkdown(md) {
     const trimmed = line.trim();
     if (!trimmed) {
       closeList();
+      continue;
+    }
+
+    // Markdown table block
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      closeList();
+      const headers = splitTableRow(trimmed);
+      i += 1; // skip separator
+      const rows = [];
+      while (i + 1 < lines.length && lines[i + 1].trim().includes('|') && lines[i + 1].trim() !== '') {
+        i += 1;
+        rows.push(splitTableRow(lines[i]));
+      }
+      html.push(
+        `<div class="md-table-wrap"><table class="md-table"><thead><tr>${headers
+          .map((h) => `<th>${renderInline(h)}</th>`)
+          .join('')}</tr></thead><tbody>${rows
+          .map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join('')}</tr>`)
+          .join('')}</tbody></table></div>`
+      );
       continue;
     }
 

@@ -13,7 +13,16 @@ import { createRelayServer } from '../src/server.mjs';
 import { encryptSecret, decryptSecret } from '../src/crypto-store.mjs';
 import { compareSemver } from '../src/updater.mjs';
 import { detectCrossChatHandoffIntent } from '../src/harvester.mjs';
-import { CONFIG_PATH, DATA_DIR, DEFAULT_CONFIG, loadConfig, saveConfig } from '../src/config.mjs';
+import {
+  CONFIG_PATH,
+  DATA_DIR,
+  DEFAULT_CONFIG,
+  loadConfig,
+  resolveSensibleDefaultWorkspace,
+  saveConfig,
+} from '../src/config.mjs';
+import { createSessionWatcher } from '../src/watcher.mjs';
+import { renderMarkdown } from '../public/markdown.js';
 import { upsertManagedBlock, MARKER_START, MARKER_END } from '../src/memory-sync.mjs';
 import { clearWebBridgeState } from '../src/web-bridge.mjs';
 import {
@@ -452,7 +461,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     });
     assert.equal(localStatus.status, 200);
     const localStatusJson = await localStatus.json();
-    assert.equal(localStatusJson.version, '0.7.1');
+    assert.equal(localStatusJson.version, '0.7.2');
 
     // Web Bridge endpoint still allows ChatGPT/Claude/Gemini web origins
     const bridgeOk = await fetch(`${started.url}/api/bridge/status`, {
@@ -464,7 +473,7 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     const diagRes = await fetch(`${started.url}/api/diagnostics`);
     assert.equal(diagRes.status, 200);
     const diag = await diagRes.json();
-    assert.equal(diag.version, '0.7.1');
+    assert.equal(diag.version, '0.7.2');
     assert.equal(diag.agents.length, 3);
     assert.ok(Array.isArray(diag.mcpApps));
 
@@ -795,6 +804,59 @@ test('v0.7.0: Usage-limit detection, reset parsing, LIMIT status API, and live a
   } finally {
     clearUsageLimit('claude');
     await relay.stop();
+    cleanup();
+  }
+});
+
+test('v0.7.2: Markdown inline code/tables/links, sensible workspace fallback, canonical labels, and watcher summary counts', () => {
+  // 1. Markdown inline code preserves `*` without italic corruption, renders safe links and tables
+  const mdOut = renderMarkdown(
+    'Use `a * b * c` with **bold** and [Docs](https://example.com/docs).\n\n| Agent | Status |\n| --- | --- |\n| Codex | Ready |\n| Antigravity | Web |\n'
+  );
+  assert.ok(mdOut.includes('<code>a * b * c</code>'), 'Asterisks inside inline code must stay literal');
+  assert.ok(!mdOut.includes('<em>'), 'Inline code asterisks must not be turned into <em>');
+  assert.ok(mdOut.includes('<strong>bold</strong>'));
+  assert.ok(mdOut.includes('<a href="https://example.com/docs" target="_blank" rel="noopener">Docs</a>'));
+  assert.ok(mdOut.includes('<table class="md-table">'));
+  assert.ok(mdOut.includes('<td>Antigravity</td>'));
+
+  // Unsafe javascript: links must not be rendered as clickable anchors
+  const xssOut = renderMarkdown('[click](javascript:alert(1))');
+  assert.ok(!xssOut.includes('<a '));
+
+  // 2. Default workspace never points to AppData\Local\RelayHub\app
+  const resolved = resolveSensibleDefaultWorkspace('C:\\Users\\demo\\AppData\\Local\\RelayHub\\app');
+  assert.ok(!/[\\/]AppData[\\/]Local[\\/]RelayHub(?:[\\/]app)?$/i.test(resolved));
+
+  // 3. Canonical agent labels (Claude Code / Codex / Antigravity) override stale saved labels
+  const prevCfg = loadConfig();
+  try {
+    saveConfig({
+      ...prevCfg,
+      defaultWorkspace: 'C:\\Users\\demo\\AppData\\Local\\RelayHub\\app',
+      agents: {
+        ...prevCfg.agents,
+        claude: { ...prevCfg.agents.claude, label: 'Legacy Claude' },
+        gemini: { ...prevCfg.agents.gemini, label: 'Gemini / Antigravity' },
+      },
+    });
+    const reloaded = loadConfig();
+    assert.equal(reloaded.agents.claude.label, 'Claude Code');
+    assert.equal(reloaded.agents.codex.label, 'Codex');
+    assert.equal(reloaded.agents.gemini.label, 'Antigravity');
+    assert.ok(!/[\\/]AppData[\\/]Local[\\/]RelayHub(?:[\\/]app)?$/i.test(reloaded.defaultWorkspace));
+  } finally {
+    saveConfig(prevCfg);
+  }
+
+  // 4. Watcher status includes claudeCowork and webBridge keys
+  const { store, cleanup } = makeTempDb();
+  try {
+    const watcher = createSessionWatcher(store, 60);
+    const st = watcher.getStatus();
+    assert.equal(typeof st.claudeCowork, 'number');
+    assert.equal(typeof st.webBridge, 'number');
+  } finally {
     cleanup();
   }
 });

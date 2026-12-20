@@ -4,9 +4,9 @@ import { initStarfield } from './particles.js';
 const starfield = initStarfield(document.getElementById('starfield-canvas'));
 
 const AGENT_META = {
-  claude: { name: 'Claude / Claude Code', short: 'Claude', dot: 'dot-claude' },
-  codex: { name: 'ChatGPT / Codex', short: 'Codex', dot: 'dot-codex' },
-  gemini: { name: 'Gemini / Antigravity', short: 'Gemini', dot: 'dot-gemini' },
+  claude: { name: 'Claude Code', short: 'Claude Code', dot: 'dot-claude' },
+  codex: { name: 'Codex', short: 'Codex', dot: 'dot-codex' },
+  gemini: { name: 'Antigravity', short: 'Antigravity', dot: 'dot-gemini' },
   auto: { name: 'Smart Router', short: 'Auto', dot: 'dot-gemini' },
   user: { name: 'You', short: 'You', dot: 'dot-user' },
 };
@@ -638,11 +638,12 @@ function renderTurnElement(turn) {
       </div>`
     : '';
 
+  const traceCount = meta.activityTrace?.stepCount || meta.activityTrace?.steps?.length || 0;
   const traceHtml =
     turn.role === 'assistant' && meta.activityTrace?.steps?.length
       ? `<details class="trace-summary">
           <summary>
-            <span>${meta.activityTrace.stepCount || meta.activityTrace.steps.length} steps${meta.activityTrace.subagentCount ? ` · ${meta.activityTrace.subagentCount} subagent(s)` : ''}${meta.durationMs ? ` · ${formatDurationShort(meta.durationMs)}` : ''}</span>
+            <span>${traceCount} ${traceCount === 1 ? 'step' : 'steps'}${meta.activityTrace.subagentCount ? ` · ${meta.activityTrace.subagentCount} ${meta.activityTrace.subagentCount === 1 ? 'subagent' : 'subagents'}` : ''}${meta.durationMs ? ` · ${formatDurationShort(meta.durationMs)}` : ''}</span>
             <span>Process map ▾</span>
           </summary>
           <div class="activity-feed">
@@ -772,6 +773,11 @@ function renderLiveAgentsBar(liveStreams) {
   el.liveAgentsBar.classList.remove('hidden');
 }
 
+function clearOrbitalWelcome() {
+  el.chatStream.querySelector('.orbital-welcome')?.remove();
+  starfield.setMode('ambient');
+}
+
 function renderTurns() {
   el.chatStream.innerHTML = '';
   if (!state.turns.length) {
@@ -780,9 +786,9 @@ function renderTurns() {
       <div class="orbital-welcome">
         <h1>Relay</h1>
         <div class="orbital-quick-links">
-          <button type="button" class="orbital-link" data-quick-agent="claude"><span class="dot dot-claude"></span>Claude</button>
+          <button type="button" class="orbital-link" data-quick-agent="claude"><span class="dot dot-claude"></span>Claude Code</button>
           <button type="button" class="orbital-link" data-quick-agent="codex"><span class="dot dot-codex"></span>Codex</button>
-          <button type="button" class="orbital-link" data-quick-agent="gemini"><span class="dot dot-gemini"></span>Gemini</button>
+          <button type="button" class="orbital-link" data-quick-agent="gemini"><span class="dot dot-gemini"></span>Antigravity</button>
           <button type="button" class="orbital-link" data-quick-chain="1">Chain</button>
         </div>
       </div>
@@ -1098,10 +1104,7 @@ async function sendMessage(rawPrompt, overrideAgents = null, extraBody = {}) {
         const payload = JSON.parse(dataLine);
 
         if (eventName === 'user_turn' || eventName === 'handoff') {
-          if (state.turns.length === 0) {
-            el.chatStream.innerHTML = '';
-            starfield.setMode('ambient');
-          }
+          clearOrbitalWelcome();
           if (eventName === 'handoff') {
             starfield.triggerPulse();
           }
@@ -1109,6 +1112,7 @@ async function sendMessage(rawPrompt, overrideAgents = null, extraBody = {}) {
           el.chatStream.appendChild(renderTurnElement(payload));
           el.chatStream.scrollTop = el.chatStream.scrollHeight;
         } else if (eventName === 'agent_start') {
+          clearOrbitalWelcome();
           const placeholder = {
             id: payload.streamId,
             role: 'assistant',
@@ -1253,6 +1257,11 @@ async function sendMessage(rawPrompt, overrideAgents = null, extraBody = {}) {
     }
   } finally {
     clearInterval(liveTickTimer);
+    for (const entry of liveStreams.values()) {
+      entry.bodyEl?.classList.remove('streaming-cursor');
+      if (entry.activityLabelEl) entry.activityLabelEl.textContent = 'Stopped';
+      entry.activityMapEl?.querySelectorAll('.activity-dot').forEach((d) => (d.style.animation = 'none'));
+    }
     liveStreams.clear();
     renderLiveAgentsBar(liveStreams);
     state.streaming = false;
@@ -1331,6 +1340,7 @@ function openSettingsModal() {
     })
     .join('');
 
+  renderSettingsPlaybooks();
   el.settingsDialog.showModal();
 }
 
@@ -1745,7 +1755,7 @@ el.btnHarvest.addEventListener('click', async () => {
     showToast(`Scan failed: ${err.message}`);
   } finally {
     el.btnHarvest.disabled = false;
-    el.btnHarvest.textContent = 'Scan Now';
+    el.btnHarvest.textContent = 'Scan';
   }
 });
 
@@ -1759,6 +1769,7 @@ el.externalSessionFilter?.addEventListener('input', () => renderExternalSessions
         method: 'POST',
         body: JSON.stringify({ missionId: state.activeMissionId }),
       });
+      clearOrbitalWelcome();
       state.turns.push(turn);
       el.chatStream.appendChild(renderTurnElement(turn));
       el.chatStream.scrollTop = el.chatStream.scrollHeight;
@@ -1781,6 +1792,7 @@ el.externalSessionFilter?.addEventListener('input', () => renderExternalSessions
         method: 'POST',
         body: JSON.stringify({ missionId: state.activeMissionId }),
       });
+      clearOrbitalWelcome();
       state.turns.push(turn);
       el.chatStream.appendChild(renderTurnElement(turn));
       el.chatStream.scrollTop = el.chatStream.scrollHeight;
@@ -1799,6 +1811,7 @@ el.externalSessionFilter?.addEventListener('input', () => renderExternalSessions
       method: 'POST',
       body: JSON.stringify({ missionId: state.activeMissionId }),
     });
+    clearOrbitalWelcome();
     state.turns.push(turn);
     el.chatStream.appendChild(renderTurnElement(turn));
     el.chatStream.scrollTop = el.chatStream.scrollHeight;
@@ -1961,7 +1974,12 @@ async function renderConnectModal() {
     const signInLabels = {
       claude: 'Sign in with Claude',
       codex: 'Sign in with ChatGPT',
-      gemini: 'Sign in with Google',
+      gemini: 'CLI Sign In (GCP)',
+    };
+    const connectLabels = {
+      claude: 'Claude Code',
+      codex: 'Codex (ChatGPT)',
+      gemini: 'Antigravity (Gemini Web / API)',
     };
     el.connectAgentsList.innerHTML = data.agents
       .map((a) => {
@@ -1971,9 +1989,11 @@ async function renderConnectModal() {
             ? 'Web Tab Live'
             : a.hasApiKey
               ? 'API Ready'
-              : a.cliAvailable
-                ? 'Ready to Sign In'
-                : 'Not Installed';
+              : a.id === 'gemini'
+                ? 'Use Free API Key or Web Tab'
+                : a.cliAvailable
+                  ? 'Ready to Sign In'
+                  : 'Not Installed';
         const cliAction = !a.cliAvailable
           ? `<button type="button" class="btn-subtle" data-install-cli="${a.id}">Install CLI</button>`
           : `<button type="button" class="btn-subtle" data-login-cli="${a.id}">${a.cliSignedIn ? 'Switch Account' : signInLabels[a.id] || 'Sign In'}</button>`;
@@ -1982,7 +2002,7 @@ async function renderConnectModal() {
             <div class="connect-card-head">
               <div class="agent-status-left">
                 <span class="dot dot-${a.id}"></span>
-                <strong>${escapeHtml(a.label)}</strong>
+                <strong>${escapeHtml(connectLabels[a.id] || a.label)}</strong>
               </div>
               <span class="connect-status ${a.ready ? 'ready' : ''}">${escapeHtml(statusText)}</span>
             </div>
@@ -2506,8 +2526,6 @@ el.playbooksList?.addEventListener('click', async (e) => {
   state.playbooks = res.playbooks || state.playbooks;
   renderSettingsPlaybooks();
 });
-
-el.btnOpenSettings?.addEventListener('click', () => renderSettingsPlaybooks());
 
 // --- Tier 1: Export, Diagnostics, DB Backup & Auto-Updater ---
 function triggerDownload(url) {

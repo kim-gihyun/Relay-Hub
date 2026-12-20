@@ -233,10 +233,19 @@ export function ensureDataDir() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
+export function resolveSensibleDefaultWorkspace(cwd = process.cwd()) {
+  // Never default user threads to Relay Hub's internal AppData install folder!
+  if (/[\\/]AppData[\\/]Local[\\/]RelayHub(?:[\\/]app)?$/i.test(String(cwd || ''))) {
+    const docs = path.join(os.homedir(), 'Documents');
+    return fs.existsSync(docs) ? docs : os.homedir();
+  }
+  return cwd;
+}
+
 export const DEFAULT_CONFIG = {
   modelCatalogVersion: 3,
   updateRepo: 'kim-gihyun/Relay-Hub',
-  defaultWorkspace: process.cwd(),
+  defaultWorkspace: resolveSensibleDefaultWorkspace(),
   redactSecrets: true,
   exportMarkdownHandoffs: true,
   autoHarvestIntervalSec: 30,
@@ -245,7 +254,7 @@ export const DEFAULT_CONFIG = {
   compareVerifyCommand: '',
   agents: {
     claude: {
-      label: 'Claude / Claude Code',
+      label: 'Claude Code',
       provider: 'anthropic',
       mode: 'auto',
       apiKey: '',
@@ -256,7 +265,7 @@ export const DEFAULT_CONFIG = {
       color: '#c86442',
     },
     codex: {
-      label: 'ChatGPT / Codex',
+      label: 'Codex',
       provider: 'openai',
       mode: 'auto',
       apiKey: '',
@@ -267,7 +276,7 @@ export const DEFAULT_CONFIG = {
       color: '#0e8a6b',
     },
     gemini: {
-      label: 'Gemini / Antigravity',
+      label: 'Antigravity',
       provider: 'google',
       mode: 'auto',
       apiKey: '',
@@ -308,6 +317,7 @@ export function loadConfig() {
     agents[id] = {
       ...DEFAULT_CONFIG.agents[id],
       ...savedAgent,
+      label: DEFAULT_CONFIG.agents[id].label,
       options: { ...DEFAULT_AGENT_OPTIONS, ...(savedAgent.options || {}) },
     };
   }
@@ -317,6 +327,12 @@ export function loadConfig() {
     modelCatalogVersion: 3,
     agents,
   };
+  if (
+    !merged.defaultWorkspace ||
+    /[\\/]AppData[\\/]Local[\\/]RelayHub(?:[\\/]app)?$/i.test(merged.defaultWorkspace)
+  ) {
+    merged.defaultWorkspace = resolveSensibleDefaultWorkspace();
+  }
 
   return merged;
 }

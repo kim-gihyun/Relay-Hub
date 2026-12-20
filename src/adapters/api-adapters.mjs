@@ -58,6 +58,7 @@ export async function runAnthropicApi({
   systemPrompt,
   prompt,
   onChunk,
+  onActivity,
   signal,
 }) {
   if (!apiKey) throw new Error('Anthropic API key is not configured.');
@@ -72,6 +73,7 @@ export async function runAnthropicApi({
   };
   const targetModel = (aliasMap[rawModel] || rawModel).replace(/\[1m\]$/i, '');
   const budget = ANTHROPIC_THINKING_BUDGETS[thinking] || 8192;
+  const allowThinking = Boolean(thinking && thinking !== 'off' && thinking !== 'minimal' && !/haiku/i.test(targetModel));
 
   const textPrompt = appendTextAttachments(prompt, attachments);
   const imageBlocks = (attachments || [])
@@ -84,27 +86,39 @@ export async function runAnthropicApi({
     ? [...imageBlocks, { type: 'text', text: textPrompt }]
     : textPrompt;
 
-  const payload = {
-    model: targetModel,
-    max_tokens: budget + 4096,
-    stream: true,
-    system: systemPrompt,
-    messages: [{ role: 'user', content: userContent }],
+  const callAnthropic = (useThinking) => {
+    const payload = {
+      model: targetModel,
+      max_tokens: useThinking ? budget + 4096 : 8192,
+      stream: true,
+      system: systemPrompt,
+      messages: [{ role: 'user', content: userContent }],
+    };
+    if (useThinking) {
+      payload.thinking = { type: 'enabled', budget_tokens: budget };
+    }
+    return fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      signal,
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(payload),
+    });
   };
-  if (thinking && thinking !== 'off') {
-    payload.thinking = { type: 'enabled', budget_tokens: budget };
-  }
 
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    signal,
-    headers: {
-      'content-type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify(payload),
-  });
+  onActivity?.({ kind: 'phase', phase: 'reasoning', label: `Calling Anthropic API (${targetModel})…` });
+  let res = await callAnthropic(allowThinking);
+  if (!res.ok && res.status === 400 && allowThinking) {
+    const bodyText = await res.text().catch(() => '');
+    if (/thinking/i.test(bodyText)) {
+      res = await callAnthropic(false);
+    } else {
+      throw new Error(`Anthropic API HTTP 400: ${bodyText.slice(0, 300)}`);
+    }
+  }
 
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -193,6 +207,7 @@ export async function runGeminiApi({
   systemPrompt,
   prompt,
   onChunk,
+  onActivity,
   signal,
 }) {
   if (!apiKey) throw new Error('Gemini API key is not configured.');
@@ -201,16 +216,10 @@ export async function runGeminiApi({
     'orchestrator-neon': 'gemini-4-neon',
     'orchestrator-carbon': 'gemini-4-carbon',
   };
-  const targetModel = orchMap[rawModel] || rawModel;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    targetModel
-  )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
-
-  const isGeminiModern = /^gemini-(3|4)/i.test(targetModel);
-  const levelMap = { minimal: 'MINIMAL', low: 'LOW', medium: 'MEDIUM', high: 'HIGH', xhigh: 'XHIGH', max: 'XHIGH' };
-  const thinkingConfig = isGeminiModern
-    ? { thinkingLevel: levelMap[thinking] || 'HIGH' }
-    : { thinkingBudget: GEMINI_BUDGETS[thinking] || 16384 };
+  const requestedModel = orchMap[rawModel] || rawModel;
+  const fallbackQueue = [requestedModel, 'gemini-2.5-pro', 'gemini-2.5-flash'].filter(
+    (v, i, a) => v && a.indexOf(v) === i
+  );
 
   const textPrompt = appendTextAttachments(prompt, attachments);
   const userParts = [{ text: textPrompt }];
@@ -220,20 +229,42 @@ export async function runGeminiApi({
     }
   }
 
-  const res = await fetch(url, {
-    method: 'POST',
-    signal,
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ role: 'user', parts: userParts }],
-      generationConfig: { thinkingConfig },
-    }),
-  });
+  let res = null;
+  let activeModel = requestedModel;
+  let lastErrBody = '';
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Gemini API HTTP ${res.status}: ${body.slice(0, 300)}`);
+  for (const candidate of fallbackQueue) {
+    activeModel = candidate;
+    onActivity?.({ kind: 'phase', phase: 'reasoning', label: `Calling Gemini API (${candidate})…` });
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      candidate
+    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+    const isGeminiModern = /^gemini-(3|4)/i.test(candidate);
+    const levelMap = { minimal: 'MINIMAL', low: 'LOW', medium: 'MEDIUM', high: 'HIGH', xhigh: 'XHIGH', max: 'XHIGH' };
+    const thinkingConfig = isGeminiModern
+      ? { thinkingLevel: levelMap[thinking] || 'HIGH' }
+      : { thinkingBudget: GEMINI_BUDGETS[thinking] || 16384 };
+
+    res = await fetch(url, {
+      method: 'POST',
+      signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: userParts }],
+        generationConfig: { thinkingConfig },
+      }),
+    });
+    if (res.ok) break;
+    lastErrBody = await res.text().catch(() => '');
+    // Only fall back when the selected model ID is not available on this API key (404 / NOT_FOUND)
+    if (res.status !== 404 && !/NOT_FOUND|not found|is not supported/i.test(lastErrBody)) {
+      throw new Error(`Gemini API HTTP ${res.status}: ${lastErrBody.slice(0, 300)}`);
+    }
+  }
+
+  if (!res?.ok) {
+    throw new Error(`Gemini API HTTP ${res?.status || 500}: ${lastErrBody.slice(0, 300)}`);
   }
 
   let fullText = '';
@@ -246,5 +277,5 @@ export async function runGeminiApi({
       }
     }
   });
-  return { text: fullText, mode: 'api', model: `${targetModel} · ${thinking}` };
+  return { text: fullText, mode: 'api', model: `${activeModel} · ${thinking}` };
 }

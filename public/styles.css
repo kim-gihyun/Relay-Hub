@@ -2594,3 +2594,40 @@ body.spotlight-mode .chat-stream {
   align-items: center;
   gap: 6px;
 }
+
+/* Markdown Tables & Links */
+.turn-body a {
+  color: var(--gemini);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md-table-wrap {
+  margin: 10px 0;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.md-table th,
+.md-table td {
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+
+.md-table th {
+  background: var(--surface-muted);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.md-table tr:last-child td {
+  border-bottom: none;
+}
