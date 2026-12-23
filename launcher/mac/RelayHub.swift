@@ -273,7 +273,8 @@ final class RelayWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUID
                 window.relayErrors = [];
                 addEventListener('error', (e) => {
                   const text = String(e.message || e.target?.src || e.target?.href || 'error');
-                  if (!text.startsWith('ResizeObserver loop')) relayErrors.push(text);
+                  const place = e.filename ? ` (${e.filename.split('/').pop()}:${e.lineno})` : '';
+                  if (!text.startsWith('ResizeObserver loop')) relayErrors.push(text + place);
                 }, true);
                 addEventListener('unhandledrejection', (e) => relayErrors.push(String(e.reason)));
                 """,
@@ -697,6 +698,8 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let check = """
         const until = async (test) => { for (let i = 0; i < 100 && !test(); i += 1) await new Promise((r) => setTimeout(r, 100)); return Boolean(test()); };
         const result = { signedIn: await until(() => document.querySelector('#prompt-input')) };
+        // Filled in by the page's own code, with what the server told it.
+        result.works = await until(() => document.querySelectorAll('.agent-status-row').length === 3);
         result.address = location.pathname + location.search;
         result.status = await fetch('/api/status').then((r) => r.status);
         result.fonts = await document.fonts.ready.then(() => document.fonts.size > 0);

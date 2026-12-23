@@ -51,7 +51,11 @@ jobs:
         if: always()
         with:
           name: RelayHub-Mac-${{ matrix.os }}
-          path: |
-            dist/RelayHub-Mac.dmg
-            dist/smoke/
+          path: dist/RelayHub-Mac.dmg
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-${{ matrix.os }} # what the window looked like, and the server's log
+          path: dist/smoke/
           retention-days: 14

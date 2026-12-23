@@ -281,6 +281,35 @@ export function initStarfield(canvas) {
   return run2dFallback(canvas, state);
 }
 
+/** What the rest of the window can do with the background, however it is drawn. */
+function controlsFor(state) {
+  return {
+    setMode(mode) {
+      state.mode = mode;
+      state.targetModeMix = mode === 'ring' ? 1.0 : 0.0;
+    },
+    recenter() {
+      const m = measureStageCenter();
+      state.cx = m.cx;
+      state.cy = m.cy;
+      state.ringRadius = m.ringRadius;
+    },
+    triggerPulse() {
+      state.pulse = 1.0;
+    },
+    setTheme(theme) {
+      state.themeLight = theme === 'light' ? 1.0 : 0.0;
+    },
+    togglePause() {
+      state.paused = !state.paused;
+      return state.paused;
+    },
+    isPaused() {
+      return state.paused;
+    },
+  };
+}
+
 function compileShader(gl, type, src) {
   const sh = gl.createShader(type);
   gl.shaderSource(sh, src);
@@ -418,35 +447,20 @@ function runWebGlEngine(canvas, gl, state) {
   }
   requestAnimationFrame(frame);
 
-  return {
-    setMode(mode) {
-      state.mode = mode;
-      state.targetModeMix = mode === 'ring' ? 1.0 : 0.0;
-    },
-    recenter() {
-      const m = measureStageCenter();
-      state.cx = m.cx;
-      state.cy = m.cy;
-      state.ringRadius = m.ringRadius;
-    },
-    triggerPulse() {
-      state.pulse = 1.0;
-    },
-    setTheme(theme) {
-      state.themeLight = theme === 'light' ? 1.0 : 0.0;
-    },
-    togglePause() {
-      state.paused = !state.paused;
-      return state.paused;
-    },
-    isPaused() {
-      return state.paused;
-    },
-  };
+  return controlsFor(state);
 }
 
 function run2dFallback(canvas, state) {
-  const ctx = canvas.getContext('2d');
+  let ctx = canvas.getContext('2d');
+  if (!ctx) {
+    // A canvas that has tried WebGL never gives out a 2D context, so draw on a fresh one.
+    const fresh = canvas.cloneNode();
+    canvas.replaceWith(fresh);
+    canvas = fresh;
+    ctx = canvas.getContext('2d');
+  }
+  // Only decoration: without it the window must still work.
+  if (!ctx) return controlsFor(state);
   const { starData, hueData, count } = generateStars(600);
   const colorsLight = ['#7a7f8a', '#c86442', '#0e8a6b', '#2f68d8'];
   const colorsDark = ['#94a3b8', '#e08262', '#28c29a', '#65c9f5'];
@@ -520,29 +534,5 @@ function run2dFallback(canvas, state) {
   }
   requestAnimationFrame(frame);
 
-  return {
-    setMode(mode) {
-      state.mode = mode;
-      state.targetModeMix = mode === 'ring' ? 1.0 : 0.0;
-    },
-    recenter() {
-      const m = measureStageCenter();
-      state.cx = m.cx;
-      state.cy = m.cy;
-      state.ringRadius = m.ringRadius;
-    },
-    triggerPulse() {
-      state.pulse = 1.0;
-    },
-    setTheme(theme) {
-      state.themeLight = theme === 'light' ? 1.0 : 0.0;
-    },
-    togglePause() {
-      state.paused = !state.paused;
-      return state.paused;
-    },
-    isPaused() {
-      return state.paused;
-    },
-  };
+  return controlsFor(state);
 }
