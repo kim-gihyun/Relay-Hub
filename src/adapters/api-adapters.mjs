@@ -23,6 +23,7 @@ async function consumeSseStream(response, onEvent) {
   }
 }
 
+// Thinking budgets for the Claude models that still take one (Opus 4.5, Sonnet 4.5 and older).
 const ANTHROPIC_THINKING_BUDGETS = {
   minimal: 1024,
   low: 2048,
@@ -31,6 +32,51 @@ const ANTHROPIC_THINKING_BUDGETS = {
   xhigh: 24576,
   max: 32000,
 };
+
+// Relay thinking level -> API effort level, for the models that take an effort level
+// (Claude 4.6 and every 5.x model). Those models have no "off"; the lowest level is "low".
+const ANTHROPIC_EFFORT = {
+  off: 'low',
+  minimal: 'low',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'xhigh',
+  max: 'max',
+};
+
+const ANTHROPIC_ADAPTIVE_MAX_TOKENS = 64000;
+const ANTHROPIC_PLAIN_MAX_TOKENS = 8192;
+
+/**
+ * Splits "claude-opus-5-6" into { major: 5, minor: 6 }. Returns null for ids that do not
+ * follow the family-first naming (Claude 3.x ids such as "claude-3-7-sonnet-…", or names
+ * Relay has never seen). A date suffix is not a minor version: "claude-sonnet-4-20250514" is 4.0.
+ */
+function parseClaudeVersion(modelId) {
+  const m = /^claude-[a-z]+-(\d+)(?:-(\d{1,2})(?!\d))?/i.exec(modelId);
+  return m ? { major: Number(m[1]), minor: Number(m[2] || 0) } : null;
+}
+
+/**
+ * Claude 4.6 and every 5.x model take adaptive thinking plus an effort level, and the 5.x
+ * models reject a fixed thinking budget outright (HTTP 400). Older models still need the budget.
+ * An id Relay cannot read is treated as current: new models keep the current request shape.
+ */
+function usesAdaptiveThinking(modelId) {
+  if (/^claude-\d/i.test(modelId)) return false; // Claude 3.x naming
+  const version = parseClaudeVersion(modelId);
+  if (!version) return true;
+  return version.major > 4 || (version.major === 4 && version.minor >= 6);
+}
+
+function anthropicEffort(modelId, thinking) {
+  const effort = ANTHROPIC_EFFORT[thinking] || 'medium';
+  const version = parseClaudeVersion(modelId);
+  // Opus 4.6 and Sonnet 4.6 stop at "high" below "max"; "xhigh" arrived with 4.7.
+  if (effort === 'xhigh' && version && version.major === 4 && version.minor === 6) return 'high';
+  return effort;
+}
 
 const GEMINI_BUDGETS = {
   minimal: 1024,
@@ -62,18 +108,23 @@ export async function runAnthropicApi({
   signal,
 }) {
   if (!apiKey) throw new Error('Anthropic API key is not configured.');
-  const rawModel = model || 'claude-opus-5-5';
+  const rawModel = model || 'claude-opus-5-6';
+  // The Claude Code CLI aliases mean "the newest model of that family"; the API needs a real id.
   const aliasMap = {
-    default: 'claude-opus-5-5',
+    default: 'claude-opus-5-6',
     fable: 'claude-fable-5-2',
-    opus: 'claude-opus-5-5',
-    opusplan: 'claude-opus-5-5',
-    sonnet: 'claude-sonnet-5-5',
+    opus: 'claude-opus-5-6',
+    opusplan: 'claude-opus-5-6',
+    sonnet: 'claude-sonnet-5-6',
     haiku: 'claude-haiku-5-5',
   };
   const targetModel = (aliasMap[rawModel] || rawModel).replace(/\[1m\]$/i, '');
+  const adaptive = usesAdaptiveThinking(targetModel);
   const budget = ANTHROPIC_THINKING_BUDGETS[thinking] || 8192;
-  const allowThinking = Boolean(thinking && thinking !== 'off' && thinking !== 'minimal' && !/haiku/i.test(targetModel));
+  const useBudget = Boolean(
+    !adaptive && thinking && thinking !== 'off' && thinking !== 'minimal' && !/haiku/i.test(targetModel)
+  );
+  const tuned = adaptive || useBudget;
 
   const textPrompt = appendTextAttachments(prompt, attachments);
   const imageBlocks = (attachments || [])
@@ -86,15 +137,23 @@ export async function runAnthropicApi({
     ? [...imageBlocks, { type: 'text', text: textPrompt }]
     : textPrompt;
 
-  const callAnthropic = (useThinking) => {
+  // `withTuning: false` is the plain request: no thinking or effort settings at all. Every model
+  // accepts it (the 5.x models then think adaptively at their own default effort).
+  const callAnthropic = (withTuning) => {
     const payload = {
       model: targetModel,
-      max_tokens: useThinking ? budget + 4096 : 8192,
+      max_tokens: ANTHROPIC_PLAIN_MAX_TOKENS,
       stream: true,
       system: systemPrompt,
       messages: [{ role: 'user', content: userContent }],
     };
-    if (useThinking) {
+    if (withTuning && adaptive) {
+      // Thinking counts against max_tokens, so leave room for both the thinking and the answer.
+      payload.max_tokens = ANTHROPIC_ADAPTIVE_MAX_TOKENS;
+      payload.thinking = { type: 'adaptive' };
+      payload.output_config = { effort: anthropicEffort(targetModel, thinking) };
+    } else if (withTuning && useBudget) {
+      payload.max_tokens = budget + 4096;
       payload.thinking = { type: 'enabled', budget_tokens: budget };
     }
     return fetch('https://api.anthropic.com/v1/messages', {
@@ -110,10 +169,11 @@ export async function runAnthropicApi({
   };
 
   onActivity?.({ kind: 'phase', phase: 'reasoning', label: `Calling Anthropic API (${targetModel})…` });
-  let res = await callAnthropic(allowThinking);
-  if (!res.ok && res.status === 400 && allowThinking) {
+  let res = await callAnthropic(tuned);
+  if (!res.ok && res.status === 400 && tuned) {
     const bodyText = await res.text().catch(() => '');
-    if (/thinking/i.test(bodyText)) {
+    // Only a complaint about the settings Relay added is worth a second try without them.
+    if (/thinking|effort|output_config|budget_tokens|max_tokens/i.test(bodyText)) {
       res = await callAnthropic(false);
     } else {
       throw new Error(`Anthropic API HTTP 400: ${bodyText.slice(0, 300)}`);
@@ -126,12 +186,34 @@ export async function runAnthropicApi({
   }
 
   let fullText = '';
+  let stopReason = '';
+  let streamError = '';
   await consumeSseStream(res, (ev) => {
     if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && ev.delta.text) {
       fullText += ev.delta.text;
       onChunk?.(ev.delta.text);
+    } else if (ev.type === 'message_delta' && ev.delta?.stop_reason) {
+      stopReason = ev.delta.stop_reason;
+    } else if (ev.type === 'error') {
+      streamError = ev.error?.message || ev.error?.type || 'unknown error';
     }
   });
+
+  // The API reports some failures with HTTP 200: an error event part-way through the stream,
+  // or a safety check declining the request. Neither may pass as a normal (or empty) reply.
+  if (streamError) {
+    throw new Error(`Anthropic API error while streaming (${targetModel}): ${streamError}`);
+  }
+  if (stopReason === 'refusal') {
+    if (!fullText.trim()) {
+      throw new Error(
+        `Claude (${targetModel}) declined this request (a safety check stopped it). Rephrase it, or pick another model.`
+      );
+    }
+    const note = `\n\n_Claude stopped here: a safety check declined the rest of this reply._`;
+    fullText += note;
+    onChunk?.(note);
+  }
   return { text: fullText, mode: 'api', model: `${targetModel} · ${thinking}` };
 }
 
@@ -238,7 +320,7 @@ export async function runGeminiApi({
     onActivity?.({ kind: 'phase', phase: 'reasoning', label: `Calling Gemini API (${candidate})…` });
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       candidate
-    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+    )}:streamGenerateContent?alt=sse`;
     const isGeminiModern = /^gemini-(3|4)/i.test(candidate);
     const levelMap = { minimal: 'MINIMAL', low: 'LOW', medium: 'MEDIUM', high: 'HIGH', xhigh: 'XHIGH', max: 'XHIGH' };
     const thinkingConfig = isGeminiModern
@@ -249,7 +331,8 @@ export async function runGeminiApi({
       fetch(url, {
         method: 'POST',
         signal,
-        headers: { 'content-type': 'application/json' },
+        // The key travels in a header, never in the URL (URLs leak into logs and proxies).
+        headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: 'user', parts: userParts }],

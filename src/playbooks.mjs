@@ -45,6 +45,18 @@ export const BUILTIN_PLAYBOOKS = [
       'Act as an adversarial senior reviewer. Critique the previous agent response above—find blind spots, hidden bugs, missing edge cases, or simpler alternatives. {{input}}',
     builtin: true,
   },
+  {
+    // Listed here so it shows up when you type "/". The chat handler reads /split itself
+    // (public/split.js) before any playbook is looked up.
+    id: 'split',
+    command: '/split',
+    label: 'Split Work',
+    description: 'A different task per AI: "@claude …" and "@codex …" on their own lines, or just the job and one AI divides it',
+    mode: 'split',
+    agents: ['claude', 'codex', 'gemini'],
+    promptTemplate: '{{input}}',
+    builtin: true,
+  },
 ];
 
 function getPlaybooksFile() {

@@ -274,57 +274,20 @@ namespace RelayHubDesktop
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
-        private static extern bool BringWindowToTop(IntPtr hWnd);
+        private static extern bool IsIconic(IntPtr hWnd);
 
-        [DllImport("user32.dll")]
-        private static extern bool AllowSetForegroundWindow(int dwProcessId);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll")]
-        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-
-        [DllImport("kernel32.dll")]
-        private static extern uint GetCurrentThreadId();
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-
-        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
-        private const uint SWP_NOMOVE = 0x0002;
-        private const uint SWP_NOSIZE = 0x0001;
-        private const uint SWP_SHOWWINDOW = 0x0040;
         private const int SW_RESTORE = 9;
 
+        // Minimal, polite focus: restore if minimised and ask Windows to bring it forward.
+        // No ASFW_ANY grant, no thread-input attaching, no TOPMOST toggling (which would clear
+        // a window's own always-on-top state).
         static void ForceWindowForeground(IntPtr hWnd)
         {
             if (hWnd == IntPtr.Zero) return;
             try
             {
-                AllowSetForegroundWindow(-1);
-                IntPtr fg = GetForegroundWindow();
-                uint fgPid;
-                uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
-                uint curThread = GetCurrentThreadId();
-                bool attached = false;
-                if (fgThread != 0 && fgThread != curThread)
-                {
-                    attached = AttachThreadInput(curThread, fgThread, true);
-                }
-                try
-                {
-                    ShowWindow(hWnd, SW_RESTORE);
-                    SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                    BringWindowToTop(hWnd);
-                    SetForegroundWindow(hWnd);
-                    SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                }
-                finally
-                {
-                    if (attached) AttachThreadInput(curThread, fgThread, false);
-                }
+                if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+                SetForegroundWindow(hWnd);
             }
             catch { }
         }
@@ -363,10 +326,13 @@ namespace RelayHubDesktop
         {
             try
             {
-                AllowSetForegroundWindow(-1);
                 if (!string.IsNullOrEmpty(url))
                 {
-                    Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
+                    // Only absolute web URLs: never hand file:, ms-msdt:, search-ms: etc. to the shell.
+                    Uri parsed;
+                    if (!Uri.TryCreate(url, UriKind.Absolute, out parsed)) return;
+                    if (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) return;
+                    Process.Start(new ProcessStartInfo { FileName = parsed.AbsoluteUri, UseShellExecute = true });
                 }
                 for (int i = 0; i < 12; i++)
                 {
@@ -490,6 +456,10 @@ namespace RelayHubDesktop
 
                 if (!createdNew)
                 {
+                    // The first instance may still be starting the server: wait for it (bounded)
+                    // so the window does not open on a dead port, then sign the window in.
+                    WaitForServerReady(15000);
+                    ReadAuthToken(3000);
                     OpenDesktopWindow();
                     return;
                 }
@@ -504,12 +474,25 @@ namespace RelayHubDesktop
                         splash.SetStatus("Preparing workspace");
                         ExtractEmbeddedAppIfNeeded();
 
-                        _nodeExe = FindNodeExecutable();
+                        string tooOldNode;
+                        _nodeExe = FindNodeExecutable(out tooOldNode);
+                        if (string.IsNullOrEmpty(_nodeExe) && !string.IsNullOrEmpty(tooOldNode))
+                        {
+                            splash.FadeOutAndClose();
+                            MessageBox.Show(
+                                "Relay Hub needs Node.js 22.13 or newer. You have " + tooOldNode + ".\n\nInstall the current LTS from https://nodejs.org and start Relay Hub again.",
+                                "Relay — Node.js Update Required",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Warning
+                            );
+                            Application.Exit();
+                            return;
+                        }
                         if (string.IsNullOrEmpty(_nodeExe))
                         {
                             splash.FadeOutAndClose();
                             MessageBox.Show(
-                                "Relay requires Node.js 22.5+ (Node 24 recommended).\n\nInstall Node.js from https://nodejs.org and launch Relay again.",
+                                "Relay requires Node.js 22.13 or newer (Node 24 recommended).\n\nInstall Node.js from https://nodejs.org and launch Relay again.",
                                 "Relay — Node.js Required",
                                 MessageBoxButtons.OK,
                                 MessageBoxIcon.Warning
@@ -517,6 +500,8 @@ namespace RelayHubDesktop
                             Application.Exit();
                             return;
                         }
+
+                        StopLegacyServerIfPresent();
 
                         if (IsServerHealthy() && !IsServerBuildCurrent())
                         {
@@ -529,13 +514,16 @@ namespace RelayHubDesktop
                         {
                             splash.SetStatus("Connecting agents");
                             StartNodeDaemon();
-                            bool ready = WaitForServerReady(9000);
+                            // Returns as soon as the server answers (usually under a second) or as
+                            // soon as node exits. The long limit only matters on a cold first start,
+                            // when antivirus is still scanning the files that were just unpacked.
+                            bool ready = WaitForServerReady(25000);
                             if (!ready)
                             {
                                 splash.FadeOutAndClose();
                                 string logHint = Path.Combine(_dataDir, "logs", "daemon.log");
                                 MessageBox.Show(
-                                    "Relay server could not start on ports 4318-4328.\n\nDiagnostics log:\n" + logHint,
+                                    (_serverError ?? "Relay server could not start on ports 4318-4328.") + "\n\nDiagnostics log:\n" + logHint,
                                     "Relay — Startup Error",
                                     MessageBoxButtons.OK,
                                     MessageBoxIcon.Error
@@ -545,6 +533,10 @@ namespace RelayHubDesktop
                                 return;
                             }
                         }
+
+                        // The server writes data\auth-token at startup; read it (briefly retrying)
+                        // so every window opens signed in and launcher API calls carry the bearer.
+                        ReadAuthToken(3000);
 
                         splash.SetStatus("Opening Relay");
                         splash.BeginInvoke((Action)(() =>
@@ -629,20 +621,22 @@ namespace RelayHubDesktop
                     }
                 }
 
-                foreach (string sub in new[] { "src", "public", "extension", "scripts" })
-                {
-                    string target = Path.Combine(_appDir, sub);
-                    if (Directory.Exists(target))
-                    {
-                        Directory.Delete(target, true);
-                    }
-                }
+                // New build: wipe the whole app\ payload so stale or foreign files cannot linger.
+                // (data\ and webview\ are siblings of app\ and are never touched here.)
+                WipeDirectoryContents(_appDir);
 
+                string appDirFull = Path.GetFullPath(_appDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 using (ZipArchive archive = ZipFile.OpenRead(tempZip))
                 {
                     foreach (ZipArchiveEntry entry in archive.Entries)
                     {
-                        string destPath = Path.Combine(_appDir, entry.FullName.Replace('/', Path.DirectorySeparatorChar));
+                        string destPath = Path.GetFullPath(Path.Combine(_appDir, entry.FullName.Replace('/', Path.DirectorySeparatorChar)));
+                        if (!destPath.StartsWith(appDirFull, StringComparison.OrdinalIgnoreCase))
+                        {
+                            // zip-slip guard: never write outside app\
+                            AppendDaemonLog("launcher", "Skipped payload entry outside the app folder: " + entry.FullName);
+                            continue;
+                        }
                         if (string.IsNullOrEmpty(entry.Name))
                         {
                             Directory.CreateDirectory(destPath);
@@ -666,32 +660,133 @@ namespace RelayHubDesktop
             }
         }
 
-        static string FindNodeExecutable()
+        static void WipeDirectoryContents(string dir)
         {
-            string[] candidates = new[]
+            if (!Directory.Exists(dir)) return;
+            foreach (string sub in Directory.GetDirectories(dir))
             {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "nodejs", "node.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "nodejs", "node.exe"),
-            };
-
-            foreach (string path in candidates)
-            {
-                if (File.Exists(path)) return path;
+                try { Directory.Delete(sub, true); } catch { }
             }
+            foreach (string file in Directory.GetFiles(dir))
+            {
+                try { File.Delete(file); } catch { }
+            }
+        }
 
+        static readonly Version MinNodeVersion = new Version(22, 13, 0);
+
+        /// Runs "node -p process.versions.node" hidden with a short timeout. Null if unknown.
+        static Version GetNodeVersion(string nodeExe)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo
+                {
+                    FileName = nodeExe,
+                    Arguments = "-p process.versions.node",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return null;
+                    if (!p.WaitForExit(5000))
+                    {
+                        try { p.Kill(); } catch { }
+                        return null;
+                    }
+                    string output = p.StandardOutput.ReadToEnd().Trim();
+                    Version v;
+                    if (Version.TryParse(output, out v)) return v;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        /// Returns the newest node.exe that is >= 22.13 (node:sqlite needs a flag before that). If only older ones exist, returns null and
+        /// sets tooOldVersion to the newest version found (for a specific error message).
+        static string FindNodeExecutable(out string tooOldVersion)
+        {
+            tooOldVersion = null;
+            System.Collections.Generic.List<string> candidates = new System.Collections.Generic.List<string>();
+            candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"));
+            candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "nodejs", "node.exe"));
+            candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "nodejs", "node.exe"));
             string envPath = Environment.GetEnvironmentVariable("PATH") ?? "";
             foreach (string dir in envPath.Split(';'))
             {
                 try
                 {
-                    string p = Path.Combine(dir.Trim(), "node.exe");
-                    if (File.Exists(p)) return p;
+                    string d = dir.Trim().Trim('"');
+                    if (d.Length == 0) continue;
+                    candidates.Add(Path.Combine(d, "node.exe"));
                 }
                 catch { }
             }
 
-            return null;
+            string best = null;
+            Version bestVersion = null;
+            Version newestSeen = null;
+            string firstExisting = null;
+            System.Collections.Generic.HashSet<string> seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string path in candidates)
+            {
+                string full;
+                try { full = Path.GetFullPath(path); } catch { continue; }
+                if (!seen.Add(full) || !File.Exists(full)) continue;
+                if (firstExisting == null) firstExisting = full;
+                Version v = GetNodeVersion(full);
+                if (v == null) continue;
+                if (newestSeen == null || v > newestSeen) newestSeen = v;
+                if (v >= MinNodeVersion && (bestVersion == null || v > bestVersion))
+                {
+                    best = full;
+                    bestVersion = v;
+                }
+            }
+
+            if (best != null) return best;
+            if (newestSeen != null)
+            {
+                tooOldVersion = newestSeen.ToString();
+                return null;
+            }
+            // node.exe exists but its version could not be read: let it try (old behaviour).
+            return firstExisting;
+        }
+
+        /// PATH for the Relay server: this process's PATH, then anything the saved user and machine
+        /// PATH have in addition, then the folder of the node.exe in use. A program that was
+        /// installed moments ago (Node.js by the installer, an agent CLI, Git) is on the saved PATH
+        /// but not yet in this process's copy of it; without this the server could not find npm
+        /// or a freshly installed CLI until Windows was signed out and in again.
+        static string BuildServerPath(string nodeExe)
+        {
+            System.Collections.Generic.List<string> parts = new System.Collections.Generic.List<string>();
+            System.Collections.Generic.HashSet<string> seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] sources = new[]
+            {
+                Environment.GetEnvironmentVariable("PATH") ?? "",
+                Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? "",
+                Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine) ?? "",
+                string.IsNullOrEmpty(nodeExe) ? "" : (Path.GetDirectoryName(nodeExe) ?? ""),
+            };
+            foreach (string source in sources)
+            {
+                foreach (string raw in source.Split(';'))
+                {
+                    string dir = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'));
+                    if (dir.Length == 0) continue;
+                    string key = dir.TrimEnd('\\', '/');
+                    if (key.Length == 0) key = dir;
+                    if (seen.Add(key)) parts.Add(dir);
+                }
+            }
+            return string.Join(";", parts.ToArray());
         }
 
         static void StartNodeDaemon()
@@ -721,6 +816,7 @@ namespace RelayHubDesktop
             psi.EnvironmentVariables["RELAY_DATA_DIR"] = _dataDir;
             psi.EnvironmentVariables["RELAY_PORT"] = DefaultPort.ToString();
             psi.EnvironmentVariables["RELAY_HOST"] = "127.0.0.1";
+            try { psi.EnvironmentVariables["PATH"] = BuildServerPath(_nodeExe); } catch { }
 
             AppendDaemonLog("launcher", "Starting Relay server via " + _nodeExe);
             _nodeProcess = new Process();
@@ -731,29 +827,134 @@ namespace RelayHubDesktop
             };
             _nodeProcess.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
-                if (!string.IsNullOrEmpty(e.Data)) AppendDaemonLog("err", e.Data);
+                if (string.IsNullOrEmpty(e.Data)) return;
+                AppendDaemonLog("err", e.Data);
+                if (e.Data.StartsWith("Relay Hub could not start: ")) _serverError = e.Data;
             };
             _nodeProcess.Start();
             _nodeProcess.BeginOutputReadLine();
             _nodeProcess.BeginErrorReadLine();
         }
 
-        static bool IsServerHealthy()
+        private static string _authToken;
+        private static volatile string _serverError; // the server's own reason for not starting
+        private static readonly Regex TokenPattern = new Regex("^[a-f0-9]{48,128}$");
+
+        /// Per-install API secret from data\auth-token (written by the server at startup).
+        /// Retries up to waitMs. Falls back to the last good value. Never logged.
+        static string ReadAuthToken(int waitMs)
+        {
+            string fromEnv = (Environment.GetEnvironmentVariable("RELAY_AUTH_TOKEN") ?? "").Trim();
+            if (TokenPattern.IsMatch(fromEnv))
+            {
+                _authToken = fromEnv;
+                return _authToken;
+            }
+            Stopwatch sw = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    string tokenPath = Path.Combine(_dataDir, "auth-token");
+                    if (File.Exists(tokenPath))
+                    {
+                        string t = File.ReadAllText(tokenPath, Encoding.UTF8).Trim();
+                        if (TokenPattern.IsMatch(t))
+                        {
+                            _authToken = t;
+                            return t;
+                        }
+                    }
+                }
+                catch { }
+                if (sw.ElapsedMilliseconds >= waitMs) break;
+                Thread.Sleep(150);
+            }
+            return _authToken;
+        }
+
+        static HttpWebRequest CreateApiRequest(string apiPath, string method, int timeoutMs, bool authenticated)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(GetAppUrl() + apiPath);
+            req.Method = method;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.Proxy = null; // loopback only; never route (or leak the token) through a proxy
+            req.KeepAlive = false;
+            if (authenticated)
+            {
+                string token = ReadAuthToken(0);
+                if (!string.IsNullOrEmpty(token)) req.Headers["Authorization"] = "Bearer " + token;
+            }
+            if (method == "POST") req.ContentLength = 0;
+            return req;
+        }
+
+        /// What only this install's server can answer to `challenge`: it has to know the access key.
+        /// The port is part of it, so an answer passed on from another port does not count.
+        static string HealthProof(string token, int port, string challenge)
+        {
+            using (var mac = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(token)))
+            {
+                byte[] sum = mac.ComputeHash(Encoding.UTF8.GetBytes("relay-health-v1:" + port.ToString() + ":" + challenge));
+                return BitConverter.ToString(sum).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
+        static string NewChallenge()
+        {
+            byte[] raw = new byte[24];
+            using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create()) rng.GetBytes(raw);
+            return BitConverter.ToString(raw).Replace("-", "").ToLowerInvariant();
+        }
+
+        /// Asking Windows takes milliseconds. Connecting to a port where nobody listens takes
+        /// Windows about two seconds to give up on.
+        static bool PortHasListener(int port)
         {
             try
             {
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(GetAppUrl() + "/api/status");
-                req.Timeout = 700;
-                req.ReadWriteTimeout = 700;
+                foreach (IPEndPoint ep in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (ep.Port == port) return true;
+                }
+                return false;
+            }
+            catch { return true; }
+        }
+
+        /// Body of GET /api/health, but only if this install's own server is answering on the port.
+        /// Another program (or another Windows user) there must never be given the access key.
+        static string GetHealthBody(int timeoutMs)
+        {
+            try
+            {
+                int port = ResolveActivePort();
+                if (!PortHasListener(port)) return null;
+                string token = ReadAuthToken(0);
+                if (string.IsNullOrEmpty(token)) return null;
+                string challenge = NewChallenge();
+                HttpWebRequest req = CreateApiRequest("/api/health?challenge=" + challenge, "GET", timeoutMs, false);
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
-                    return resp.StatusCode == HttpStatusCode.OK;
+                    if (resp.StatusCode != HttpStatusCode.OK) return null;
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string body = sr.ReadToEnd();
+                        if (!body.Contains("\"app\":\"relay-hub\"")) return null;
+                        return body.Contains("\"proof\":\"" + HealthProof(token, port, challenge) + "\"") ? body : null;
+                    }
                 }
             }
             catch
             {
-                return false;
+                return null;
             }
+        }
+
+        static bool IsServerHealthy()
+        {
+            return GetHealthBody(700) != null;
         }
 
         static bool IsServerBuildCurrent()
@@ -763,16 +964,8 @@ namespace RelayHubDesktop
                 string marker = Path.Combine(_appDir, ".relay-build-version");
                 string expected = File.Exists(marker) ? File.ReadAllText(marker).Trim() : "";
                 if (string.IsNullOrEmpty(expected)) return true;
-
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(GetAppUrl() + "/api/status");
-                req.Timeout = 900;
-                req.ReadWriteTimeout = 900;
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                {
-                    string body = sr.ReadToEnd();
-                    return body.Contains("\"buildVersion\":\"" + expected + "\"");
-                }
+                string body = GetHealthBody(900);
+                return body != null && body.Contains("\"buildVersion\":\"" + expected + "\"");
             }
             catch
             {
@@ -780,14 +973,38 @@ namespace RelayHubDesktop
             }
         }
 
+        /// A pre-0.8 Relay server has no /api/health and no access key. If one is still running on
+        /// our port (for example after the app was replaced by hand), ask it to exit so the new
+        /// server starts on the usual port instead of next to an outdated copy.
+        static void StopLegacyServerIfPresent()
+        {
+            try
+            {
+                if (!PortHasListener(ResolveActivePort()) || IsServerHealthy()) return;
+                string body;
+                HttpWebRequest probe = CreateApiRequest("/api/status", "GET", 4000, false);
+                using (HttpWebResponse resp = (HttpWebResponse)probe.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    body = sr.ReadToEnd();
+                }
+                // Only a Relay status payload carries all three of these keys.
+                if (!body.Contains("\"playbooks\"") || !body.Contains("\"watcher\"") || !body.Contains("\"mcp\"")) return;
+                AppendDaemonLog("launcher", "Stopping a pre-0.8 Relay server that was still running");
+                HttpWebRequest stop = CreateApiRequest("/api/shutdown", "POST", 1500, false);
+                using (HttpWebResponse resp = (HttpWebResponse)stop.GetResponse()) { }
+                Thread.Sleep(900);
+            }
+            catch { }
+        }
+
+        /// Graceful stop of the Relay server on the active port (only if it is Relay Hub).
         static void RequestServerShutdown()
         {
             try
             {
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(GetAppUrl() + "/api/shutdown");
-                req.Method = "POST";
-                req.Timeout = 800;
-                req.ContentLength = 0;
+                if (!IsServerHealthy()) return;
+                HttpWebRequest req = CreateApiRequest("/api/shutdown", "POST", 1500, true);
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
             }
             catch { }
@@ -827,9 +1044,19 @@ namespace RelayHubDesktop
             return null;
         }
 
+        /// UI URL that signs the window in: /?token=<secret> (the server swaps it for an HttpOnly
+        /// cookie and redirects to /). Without a readable token the plain URL opens the locked page.
+        static string GetSignedInUiUrl()
+        {
+            string token = ReadAuthToken(0);
+            string url = GetAppUrl() + "/";
+            if (!string.IsNullOrEmpty(token)) url += "?token=" + token;
+            return url;
+        }
+
         static void OpenDesktopWindow()
         {
-            string url = GetAppUrl();
+            string url = GetSignedInUiUrl();
             string browser = FindAppBrowser();
             if (!string.IsNullOrEmpty(browser))
             {
@@ -837,7 +1064,7 @@ namespace RelayHubDesktop
                 {
                     FileName = browser,
                     Arguments = string.Format(
-                        "--app={0} --user-data-dir=\"{1}\" --window-size=1440,900 --class=RelayHub",
+                        "--app=\"{0}\" --user-data-dir=\"{1}\" --window-size=1440,900 --class=RelayHub",
                         url,
                         _webviewDir
                     ),
@@ -854,14 +1081,17 @@ namespace RelayHubDesktop
         static void OpenSpotlightWindow()
         {
             string browser = FindAppBrowser();
-            string spotUrl = GetAppUrl() + "/?spotlight=1";
+            // The server's ?token= exchange keeps the "spotlight=1" flag when it redirects, so the
+            // spotlight window signs itself in the same way the main window does.
+            string spotUrl = GetSignedInUiUrl();
+            spotUrl += (spotUrl.IndexOf('?') >= 0 ? "&" : "?") + "spotlight=1";
             if (!string.IsNullOrEmpty(browser))
             {
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = browser,
                     Arguments = string.Format(
-                        "--app={0} --user-data-dir=\"{1}\" --window-size=840,560 --class=RelaySpotlight",
+                        "--app=\"{0}\" --user-data-dir=\"{1}\" --window-size=840,560 --class=RelaySpotlight",
                         spotUrl,
                         _webviewDir
                     ),
@@ -904,8 +1134,7 @@ namespace RelayHubDesktop
             {
                 try
                 {
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(GetAppUrl() + "/api/diagnostics");
-                    req.Timeout = 2500;
+                    HttpWebRequest req = CreateApiRequest("/api/diagnostics", "GET", 2500, true);
                     using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                     using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     {
@@ -933,6 +1162,14 @@ namespace RelayHubDesktop
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Quit Relay", null, delegate
             {
+                // Also stops a server adopted from a previous run (_nodeProcess == null then):
+                // graceful POST /api/shutdown with the bearer token first, kill only as a fallback.
+                RequestServerShutdown();
+                try
+                {
+                    if (_nodeProcess != null && !_nodeProcess.HasExited) _nodeProcess.WaitForExit(2000);
+                }
+                catch { }
                 Cleanup();
                 Application.Exit();
             });

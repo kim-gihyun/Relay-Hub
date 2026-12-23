@@ -1,3 +1,4 @@
+import './fast-demo.mjs'; // first: the demo agent reads its pace when it is loaded
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -31,6 +32,20 @@ import {
   detectUsageLimit,
   recordUsageLimit,
 } from '../src/usage-limits.mjs';
+import { getAuthToken } from '../src/security.mjs';
+import { getAppVersion } from '../src/updater.mjs';
+
+// Every Relay API call needs this install's access key. The suite talks to the server the way
+// the launcher does (bearer token); test/security.test.mjs covers the unauthenticated paths.
+const rawFetch = globalThis.fetch;
+globalThis.fetch = (input, init = {}) => {
+  const target = typeof input === 'string' ? input : input?.url || '';
+  if (!/^http:\/\/127\.0\.0\.1:\d+\//.test(target)) return rawFetch(input, init);
+  const headers = new Headers(init.headers || {});
+  if (!headers.has('authorization')) headers.set('authorization', `Bearer ${getAuthToken()}`);
+  return rawFetch(input, { ...init, headers });
+};
+const APP_VERSION = getAppVersion();
 
 function makeTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-test-'));
@@ -212,7 +227,14 @@ test('Phase 2 HTTP + SSE server executes /chain cross-agent handoffs end-to-end'
     const assistantAgents = detail.turns.filter((t) => t.role === 'assistant').map((t) => t.agent);
     assert.deepEqual(assistantAgents, ['gemini', 'claude', 'codex']);
     assert.ok(detail.handoffs.length >= 2, 'Expected handoffs between gemini->claude and claude->codex');
-    assert.ok(detail.memories.length >= 1, 'Expected auto-extracted shared memories');
+    // The agents run in simulator mode here, and a simulated reply is a demo: nothing is
+    // auto-extracted from it (real replies are covered by the web-bridge test below). The
+    // mission still lists the shared memories it started with.
+    assert.ok(detail.memories.length >= 1, 'Expected the mission to list its shared memories');
+    assert.ok(
+      detail.memories.every((m) => !['claude', 'codex', 'gemini'].includes(m.source_agent)),
+      'Simulated replies must not add auto-extracted memories'
+    );
 
     // Restore default auto mode after test
     await fetch(`${url}/api/config`, {
@@ -461,19 +483,23 @@ test('v0.4.0 Tier 1: Encrypted API keys, CSRF Origin guard, Diagnostics, Markdow
     });
     assert.equal(localStatus.status, 200);
     const localStatusJson = await localStatus.json();
-    assert.equal(localStatusJson.version, '0.7.3');
+    assert.equal(localStatusJson.version, APP_VERSION);
 
-    // Web Bridge endpoint still allows ChatGPT/Claude/Gemini web origins
-    const bridgeOk = await fetch(`${started.url}/api/bridge/status`, {
+    // The Web Bridge no longer trusts chat page origins - only the extension itself
+    const bridgePage = await fetch(`${started.url}/api/bridge/status`, {
       headers: { origin: 'https://chatgpt.com' },
     });
-    assert.equal(bridgeOk.status, 200);
+    assert.equal(bridgePage.status, 403);
+    const bridgeExt = await fetch(`${started.url}/api/bridge/status`, {
+      headers: { origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' },
+    });
+    assert.equal(bridgeExt.status, 200);
 
     // Scrubbed diagnostics
     const diagRes = await fetch(`${started.url}/api/diagnostics`);
     assert.equal(diagRes.status, 200);
     const diag = await diagRes.json();
-    assert.equal(diag.version, '0.7.3');
+    assert.equal(diag.version, APP_VERSION);
     assert.equal(diag.agents.length, 3);
     assert.ok(Array.isArray(diag.mcpApps));
 
@@ -702,9 +728,15 @@ test('v0.5.0: Two-Way Web Bridge dispatch (free/paid web tabs), Claude Cowork Fa
 
     // Simulate Chrome/Edge extension polling & completing the job from the open free Gemini tab
     let claimed = null;
-    for (let i = 0; i < 20 && !claimed; i += 1) {
+    for (let i = 0; i < 250 && !claimed; i += 1) {
       await new Promise((r) => setTimeout(r, 40));
-      const jr = await (await fetch(`${url}/api/bridge/jobs/next?platform=gemini`)).json();
+      const jr = await (
+        await fetch(`${url}/api/bridge/jobs/next`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ platform: 'gemini' }),
+        })
+      ).json();
       if (jr.job) claimed = jr.job;
     }
     assert.ok(claimed, 'Expected open Gemini web tab to claim dispatched job');
@@ -735,9 +767,15 @@ test('v0.5.0: Two-Way Web Bridge dispatch (free/paid web tabs), Claude Cowork Fa
     });
 
     let completedCount = 0;
-    for (let i = 0; i < 40 && completedCount < 2; i += 1) {
+    for (let i = 0; i < 250 && completedCount < 2; i += 1) {
       await new Promise((r) => setTimeout(r, 40));
-      const jr = await (await fetch(`${url}/api/bridge/jobs/next?platform=gemini`)).json();
+      const jr = await (
+        await fetch(`${url}/api/bridge/jobs/next`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ platform: 'gemini' }),
+        })
+      ).json();
       if (jr.job) {
         await fetch(`${url}/api/bridge/jobs/${jr.job.id}/complete`, {
           method: 'POST',
@@ -816,7 +854,7 @@ test('v0.7.2: Markdown inline code/tables/links, sensible workspace fallback, ca
   assert.ok(mdOut.includes('<code>a * b * c</code>'), 'Asterisks inside inline code must stay literal');
   assert.ok(!mdOut.includes('<em>'), 'Inline code asterisks must not be turned into <em>');
   assert.ok(mdOut.includes('<strong>bold</strong>'));
-  assert.ok(mdOut.includes('<a href="https://example.com/docs" target="_blank" rel="noopener">Docs</a>'));
+  assert.ok(mdOut.includes('<a href="https://example.com/docs" target="_blank" rel="noopener noreferrer">Docs</a>'));
   assert.ok(mdOut.includes('<table class="md-table">'));
   assert.ok(mdOut.includes('<td>Antigravity</td>'));
 

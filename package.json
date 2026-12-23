@@ -1,17 +1,21 @@
 {
   "name": "relay-hub",
-  "version": "0.7.3",
+  "version": "0.8.0",
+  "private": true,
   "type": "module",
   "description": "Local-first cross-agent memory hub, MCP server, and unified multi-agent command center for Claude, ChatGPT/Codex, and Gemini/Antigravity.",
+  "license": "MIT",
   "scripts": {
     "start": "node src/server.mjs",
     "mcp": "node src/mcp-server.mjs",
     "harvest": "node src/harvester.mjs",
     "build:exe": "node scripts/build-exe.mjs",
+    "build:mac": "node scripts/build-mac.mjs",
     "register:mcp": "node scripts/register-mcp.mjs",
-    "test": "node --test test/relay.test.mjs"
+    "test": "node scripts/run-tests.mjs",
+    "unregister:mcp": "node scripts/register-mcp.mjs --unregister"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
   }
 }

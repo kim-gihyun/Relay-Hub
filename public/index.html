@@ -9,12 +9,13 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=3" />
   <link rel="shortcut icon" href="/favicon.ico?v=3" />
   <link rel="manifest" href="/manifest.json" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="stylesheet" href="/fonts/fonts.css" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/setup.css" />
 </head>
 <body>
+  <a class="skip-link" href="#prompt-input">Skip to the message box</a>
   <!-- Smooth high-res opening reveal curtain -->
   <div id="splash-veil" class="splash-veil" aria-hidden="true">
     <div class="splash-core">
@@ -28,7 +29,7 @@
 
   <div class="app-shell">
     <!-- Left Rail -->
-    <aside class="sidebar" aria-label="Threads and agents">
+    <aside id="sidebar" class="sidebar" aria-label="Threads and agents">
       <div class="sidebar-top">
         <div class="brand">
           <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -51,13 +52,13 @@
           <circle cx="9" cy="9" r="5.2"></circle>
           <path d="M13 13 16.2 16.2" stroke-linecap="round"></path>
         </svg>
-        <input id="global-search" type="search" placeholder="Search" autocomplete="off" />
+        <input id="global-search" type="search" placeholder="Search" aria-label="Search threads and memory" autocomplete="off" />
       </div>
 
       <div id="search-results" class="search-results hidden"></div>
 
       <div class="rail-section">
-        <div id="mission-list" class="mission-list"></div>
+        <div id="mission-list" class="mission-list" role="list" aria-label="Threads"></div>
       </div>
 
       <div class="rail-footer">
@@ -72,10 +73,16 @@
         </div>
       </div>
     </aside>
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
 
     <!-- Center Canvas -->
     <main class="main-stage">
       <header class="mission-header">
+        <button id="btn-toggle-sidebar" type="button" class="icon-btn sidebar-toggle" aria-label="Show threads and settings" aria-expanded="false" aria-controls="sidebar">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M4 6h12M4 10h12M4 14h12" stroke-linecap="round"></path>
+          </svg>
+        </button>
         <div class="mission-title-group">
           <input id="mission-title-input" class="mission-title-input" type="text" aria-label="Thread title" value="" />
           <div class="mission-meta-row">
@@ -84,8 +91,7 @@
           </div>
         </div>
         <div class="header-actions">
-          <button id="btn-export-md" class="btn-subtle" title="Export thread as Markdown">Export</button>
-          <button id="btn-inspect-handoff" class="btn-subtle" title="View Handoff Packet">Handoff</button>
+          <button id="btn-export-md" class="btn-subtle" title="Save this thread as a Markdown file">Export</button>
           <button id="btn-toggle-particles" class="icon-btn" title="Particles" aria-label="Toggle particles">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45">
               <circle cx="10" cy="10" r="6" stroke-dasharray="2.2 2.4"></circle>
@@ -98,7 +104,7 @@
               <path d="M10 3.2v1.4M10 15.4v1.4M3.2 10h1.4M15.4 10h1.4M5.2 5.2l1 1M13.8 13.8l1 1M14.8 5.2l-1 1M6.2 13.8l-1 1" stroke-linecap="round"></path>
             </svg>
           </button>
-          <button id="btn-toggle-inspector" class="icon-btn" title="Inspector" aria-label="Toggle inspector">
+          <button id="btn-toggle-inspector" type="button" class="icon-btn" title="Memory, files and chats from other apps" aria-label="Hide the memory, files and chats panel" aria-expanded="true" aria-controls="inspector">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45">
               <rect x="3.2" y="4.2" width="13.6" height="11.6" rx="2"></rect>
               <path d="M12.5 4.2v11.6"></path>
@@ -107,86 +113,157 @@
         </div>
       </header>
 
-      <div id="live-agents-bar" class="live-agents-bar hidden" aria-live="polite"></div>
+      <div id="live-agents-bar" class="live-agents-bar hidden"></div>
 
-      <section id="chat-stream" class="chat-stream" aria-live="polite"></section>
+      <section id="chat-stream" class="chat-stream" aria-label="Conversation" tabindex="0"></section>
+      <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
 
       <footer class="composer-shell">
-        <div id="composer-limit-banner" class="composer-limit-banner hidden"></div>
+        <div id="composer-limit-banner" class="composer-limit-banner hidden" role="status"></div>
         <div id="attached-files-bar" class="attached-files-bar hidden"></div>
 
         <form id="chat-form" class="composer-box">
           <div id="slash-popover" class="popover slash-popover hidden" role="listbox" aria-label="Playbooks"></div>
+          <div id="split-panel" class="split-panel hidden" role="group" aria-labelledby="split-panel-title">
+            <div class="split-panel-head">
+              <span id="split-panel-title" class="split-panel-title">Split work</span>
+              <span class="split-panel-sub">Give each AI its own task. One send starts them all.</span>
+              <button type="button" id="btn-split-close" class="icon-btn split-close" aria-label="Close split work" title="Close split work">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"></path>
+                </svg>
+              </button>
+            </div>
+            <div id="split-rows" class="split-rows"></div>
+            <p id="split-note" class="split-note hidden"></p>
+            <div class="split-panel-foot">
+              <button type="button" id="btn-split-add" class="btn-subtle">+ Add task</button>
+              <fieldset class="split-order">
+                <legend class="sr-only">When they work</legend>
+                <label><input type="radio" name="split-order" value="parallel" checked /> At the same time</label>
+                <label><input type="radio" name="split-order" value="sequence" /> One after another</label>
+              </fieldset>
+              <label class="split-check"><input type="checkbox" id="split-summarize" /> <span id="split-summarize-label">Finish with one summary</span></label>
+              <label class="split-check"><input type="checkbox" id="split-auto" /> <span id="split-auto-label">Let one AI divide the job</span></label>
+            </div>
+          </div>
+          <div class="agent-picker" role="group" aria-label="Who gets this">
+            <button type="button" class="agent-pill active" data-agent="claude">
+              <span class="dot dot-claude"></span>
+              <span>Claude Code</span>
+            </button>
+            <button type="button" class="agent-pill" data-agent="codex">
+              <span class="dot dot-codex"></span>
+              <span>Codex</span>
+            </button>
+            <button type="button" class="agent-pill" data-agent="gemini">
+              <span class="dot dot-gemini"></span>
+              <span>Antigravity</span>
+            </button>
+            <button type="button" class="agent-pill" data-agent="auto" title="Relay picks the AI that fits the request">
+              <span>Auto</span>
+            </button>
+            <span class="picker-divider" aria-hidden="true"></span>
+            <div class="popover-anchor">
+              <button type="button" id="btn-team-menu" class="agent-pill" aria-haspopup="true" aria-expanded="false" aria-controls="team-popover">
+                <span id="team-trigger-label">Several AIs</span>
+                <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M4.5 6.5 8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+              </button>
+              <div id="team-popover" class="popover team-popover hidden" role="group" aria-label="Several AIs at once">
+                <div class="popover-list">
+                  <button type="button" id="btn-split-mode" class="popover-item" aria-pressed="false" aria-expanded="false" aria-controls="split-panel">
+                    <span class="popover-item-main">
+                      <span class="popover-item-title">Split work</span>
+                      <span class="popover-item-sub">Each AI gets its own task</span>
+                    </span>
+                  </button>
+                  <button type="button" id="btn-chain-preset" class="popover-item">
+                    <span class="popover-item-main">
+                      <span class="popover-item-title">One after another</span>
+                      <span class="popover-item-sub">Each AI continues from the one before</span>
+                    </span>
+                  </button>
+                  <button type="button" id="btn-compare-mode" class="popover-item">
+                    <span class="popover-item-main">
+                      <span class="popover-item-title">Compare</span>
+                      <span class="popover-item-sub">Same question, answers side by side</span>
+                    </span>
+                  </button>
+                  <button type="button" id="btn-consensus-mode" class="popover-item">
+                    <span class="popover-item-main">
+                      <span class="popover-item-title">Combine</span>
+                      <span class="popover-item-sub">All answer, then one merges the best parts</span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div class="popover-anchor">
+              <button type="button" id="btn-webchat-menu" class="agent-pill" aria-haspopup="true" aria-expanded="false" aria-controls="webchat-popover">
+                <span>Web chat</span>
+                <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M4.5 6.5 8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+              </button>
+              <div id="webchat-popover" class="popover team-popover hidden" role="group" aria-label="Send to a web chat">
+                <div id="webchat-popover-list" class="popover-list"></div>
+              </div>
+            </div>
+          </div>
           <div class="composer-input-row">
-            <input id="file-upload-input" type="file" multiple class="hidden" accept="image/*,.txt,.md,.json,.js,.ts,.tsx,.py,.css,.html,.pdf" />
+            <input id="file-upload-input" type="file" multiple class="hidden" aria-label="Attach files" tabindex="-1" accept="image/*,.txt,.md,.json,.js,.ts,.tsx,.py,.css,.html,.pdf" />
+            <textarea
+              id="prompt-input"
+              rows="2"
+              placeholder="Ask, or describe a job. Type / for playbooks"
+              aria-label="Message"
+              aria-describedby="routing-hint"
+            ></textarea>
+          </div>
+          <div id="split-hint" class="split-hint hidden" role="status"></div>
+          <div class="composer-bar">
             <button type="button" id="btn-upload-file" class="icon-btn upload-btn" title="Attach image or file (or drop / paste)" aria-label="Attach file">
               <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
                 <path d="M13.5 6.5 7.7 12.3a1.8 1.8 0 0 0 2.5 2.5l6-6a3.4 3.4 0 0 0-4.8-4.8l-6.2 6.2a5 5 0 0 0 7.1 7.1l5.2-5.2" stroke-linecap="round" stroke-linejoin="round"></path>
               </svg>
             </button>
-            <textarea
-              id="prompt-input"
-              rows="2"
-              placeholder="Ask anything... (/ for playbooks, drop or paste images)"
-            ></textarea>
-          </div>
-          <div class="composer-bar">
-            <div class="agent-picker" role="group" aria-label="Target agent">
-              <button type="button" class="agent-pill active" data-agent="claude">
-                <span class="dot dot-claude"></span>
-                <span>Claude Code</span>
-              </button>
-              <button type="button" class="agent-pill" data-agent="codex">
-                <span class="dot dot-codex"></span>
-                <span>Codex</span>
-              </button>
-              <button type="button" class="agent-pill" data-agent="gemini">
-                <span class="dot dot-gemini"></span>
-                <span>Antigravity</span>
-              </button>
-              <button type="button" class="agent-pill" data-agent="auto">
-                <span>Auto</span>
-              </button>
-              <span class="picker-divider" aria-hidden="true"></span>
-              <button type="button" id="btn-compare-mode" class="agent-pill">Compare</button>
-              <button type="button" id="btn-consensus-mode" class="agent-pill">Consensus</button>
-              <button type="button" id="btn-chain-preset" class="agent-pill">Chain</button>
-            </div>
             <div class="composer-actions">
               <div class="popover-anchor" id="model-popover-wrap">
-                <button type="button" id="btn-model-menu" class="picker-trigger" aria-haspopup="listbox" aria-expanded="false">
-                  <span id="model-trigger-label">Claude Opus 5.5</span>
+                <button type="button" id="btn-model-menu" class="picker-trigger" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-popover">
+                  <span id="model-trigger-label">Claude Opus 5.6</span>
                   <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                     <path d="M4.5 6.5 8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"></path>
                   </svg>
                 </button>
-                <div id="model-popover" class="popover model-popover hidden" role="listbox" aria-label="Choose model">
+                <div id="model-popover" class="popover model-popover hidden" role="dialog" aria-label="Choose model">
                   <div class="popover-search-wrap">
-                    <input id="model-filter-input" type="search" placeholder="Filter models..." autocomplete="off" />
+                    <input id="model-filter-input" type="search" placeholder="Filter models..." aria-label="Filter models" autocomplete="off" />
                   </div>
-                  <div id="model-popover-list" class="popover-list"></div>
+                  <div id="model-popover-list" class="popover-list" role="group" aria-label="Models"></div>
                   <div class="popover-custom-row">
-                    <input id="custom-model-input" type="text" placeholder="Custom model ID..." autocomplete="off" />
+                    <input id="custom-model-input" type="text" placeholder="Custom model ID..." aria-label="Custom model ID" autocomplete="off" />
                     <button type="button" id="btn-apply-custom-model" class="btn-subtle">Use</button>
                   </div>
                 </div>
               </div>
 
               <div class="popover-anchor" id="thinking-popover-wrap">
-                <button type="button" id="btn-thinking-menu" class="picker-trigger thinking-trigger" aria-haspopup="listbox" aria-expanded="false" title="Thinking depth">
+                <button type="button" id="btn-thinking-menu" class="picker-trigger thinking-trigger" aria-haspopup="menu" aria-expanded="false" aria-controls="thinking-popover" title="Thinking depth">
                   <span id="thinking-trigger-bars" class="depth-bars" aria-hidden="true"></span>
                   <span id="thinking-trigger-label">High</span>
                   <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                     <path d="M4.5 6.5 8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"></path>
                   </svg>
                 </button>
-                <div id="thinking-popover" class="popover thinking-popover hidden" role="listbox" aria-label="Thinking depth">
+                <div id="thinking-popover" class="popover thinking-popover hidden" role="menu" aria-label="Thinking depth">
                   <div id="thinking-popover-list" class="popover-list"></div>
                 </div>
               </div>
 
               <div class="popover-anchor" id="mode-popover-wrap">
-                <button type="button" id="btn-mode-menu" class="picker-trigger mode-trigger" aria-haspopup="menu" aria-expanded="false" title="Permissions & capabilities">
+                <button type="button" id="btn-mode-menu" class="picker-trigger mode-trigger" aria-haspopup="menu" aria-expanded="false" aria-controls="mode-popover" title="Permissions &amp; capabilities">
                   <svg class="shield-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
                     <path d="M8 2.2 13 4.2v3.6c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.2L8 2.2Z" stroke-linejoin="round"></path>
                   </svg>
@@ -219,20 +296,20 @@
 
     <!-- Right Inspector -->
     <aside id="inspector" class="inspector" aria-label="Context">
-      <div class="inspector-tabs" role="tablist">
-        <button class="tab-btn active" role="tab" data-tab="memory" aria-selected="true">Memory</button>
-        <button class="tab-btn" role="tab" data-tab="files" aria-selected="false">Files</button>
-        <button class="tab-btn" role="tab" data-tab="sync" aria-selected="false">Sync</button>
+      <div class="inspector-tabs" role="tablist" aria-label="Context panels">
+        <button type="button" id="tabbtn-memory" class="tab-btn active" role="tab" data-tab="memory" aria-selected="true" aria-controls="tab-memory">Memory</button>
+        <button type="button" id="tabbtn-files" class="tab-btn" role="tab" data-tab="files" aria-selected="false" aria-controls="tab-files" tabindex="-1">Files</button>
+        <button type="button" id="tabbtn-sync" class="tab-btn" role="tab" data-tab="sync" aria-selected="false" aria-controls="tab-sync" tabindex="-1">Chats</button>
       </div>
 
       <!-- Memory -->
-      <div id="tab-memory" class="inspector-panel active">
+      <div id="tab-memory" class="inspector-panel active" role="tabpanel" aria-labelledby="tabbtn-memory">
         <div class="sync-block-head">
           <span class="section-label inline">Shared Vault</span>
           <button type="button" id="btn-sync-native-memory" class="btn-subtle" title="Sync pinned memories to CLAUDE.md, AGENTS.md & GEMINI.md">Sync Native</button>
         </div>
         <form id="memory-form" class="memory-add-form">
-          <textarea id="memory-content-input" rows="2" placeholder="Add memory..."></textarea>
+          <textarea id="memory-content-input" rows="2" placeholder="Add memory..." aria-label="New shared memory"></textarea>
           <div class="memory-form-row">
             <select id="memory-category-select" aria-label="Category">
               <option value="decision">Decision</option>
@@ -253,7 +330,7 @@
       </div>
 
       <!-- Files -->
-      <div id="tab-files" class="inspector-panel">
+      <div id="tab-files" class="inspector-panel" role="tabpanel" aria-labelledby="tabbtn-files">
         <form id="workspace-path-form" class="workspace-path-row">
           <input id="workspace-path-input" type="text" placeholder="Folder path" aria-label="Workspace path" />
           <button type="submit" class="btn-subtle">Link</button>
@@ -266,58 +343,59 @@
       </div>
 
       <!-- Sync -->
-      <div id="tab-sync" class="inspector-panel">
+      <div id="tab-sync" class="inspector-panel" role="tabpanel" aria-labelledby="tabbtn-sync">
         <div class="sync-block">
           <div class="sync-block-head">
-            <span class="section-label inline">Sessions</span>
+            <span class="section-label inline">Chats from your other apps</span>
             <button id="btn-harvest" class="btn-subtle">Scan</button>
           </div>
-          <input id="external-session-filter" class="sync-filter-input" type="search" placeholder="Filter Antigravity, Claude, Codex, Gemini chats..." autocomplete="off" />
+          <input id="external-session-filter" class="sync-filter-input" type="search" placeholder="Filter chats" aria-label="Filter indexed chats" autocomplete="off" />
           <div id="watcher-status-text" class="meta-line"></div>
           <div id="external-session-list" class="inspector-list compact"></div>
         </div>
 
         <div class="sync-block">
-          <span class="section-label inline">Browser Extension</span>
+          <span class="section-label inline">Browser extension folder</span>
           <div class="code-snippet-box">
             <pre id="snippet-extension-path" class="mono"></pre>
             <button class="copy-btn" data-copy-target="snippet-extension-path">Copy</button>
           </div>
         </div>
 
-        <div class="sync-block">
+        <details class="sync-block mcp-manual">
+          <summary>Connect another app by hand (MCP)</summary>
           <div class="sync-block-head">
-            <span class="section-label inline">MCP</span>
-            <button type="button" id="btn-sync-mcp-inline" class="btn-subtle">Sync All Apps</button>
+            <span class="meta-line">Or let Relay add itself to every app it finds.</span>
+            <button type="button" id="btn-sync-mcp-inline" class="btn-subtle">Add to all apps</button>
           </div>
 
-          <label class="snippet-label">Claude Code</label>
+          <div class="snippet-label">Claude Code</div>
           <div class="code-snippet-box">
             <pre id="snippet-claude-cli" class="mono"></pre>
             <button class="copy-btn" data-copy-target="snippet-claude-cli">Copy</button>
           </div>
 
-          <label class="snippet-label">Antigravity · Claude · Gemini</label>
+          <div class="snippet-label">Antigravity · Claude · Gemini</div>
           <div class="code-snippet-box">
             <pre id="snippet-mcp-json" class="mono"></pre>
             <button class="copy-btn" data-copy-target="snippet-mcp-json">Copy</button>
           </div>
 
-          <label class="snippet-label">Codex</label>
+          <div class="snippet-label">Codex</div>
           <div class="code-snippet-box">
             <pre id="snippet-codex-toml" class="mono"></pre>
             <button class="copy-btn" data-copy-target="snippet-codex-toml">Copy</button>
           </div>
-        </div>
+        </details>
       </div>
     </aside>
   </div>
 
   <!-- Settings Modal -->
-  <dialog id="settings-dialog" class="dialog">
+  <dialog id="settings-dialog" class="dialog" aria-labelledby="settings-title">
     <form id="settings-form" method="dialog" class="dialog-inner">
       <div class="dialog-header">
-        <h2>Settings</h2>
+        <h2 id="settings-title">Settings</h2>
         <button type="button" id="btn-close-settings" class="icon-btn" aria-label="Close">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke-linecap="round"></path>
@@ -344,8 +422,12 @@
           <input id="setting-auto-sync-mem" type="checkbox" />
           <span>Auto-sync pinned memories to <code class="mono">CLAUDE.md</code> / <code class="mono">AGENTS.md</code> / <code class="mono">GEMINI.md</code></span>
         </label>
-        <div class="settings-update-row" style="margin-top:4px">
-          <input id="setting-verify-cmd" type="text" placeholder="Optional Compare verify command (e.g. npm test)" autocomplete="off" />
+        <label class="checkbox-row">
+          <input id="setting-share-native-mem" type="checkbox" />
+          <span>Include this workspace's own agent memory notes in handoffs <span class="meta-line">(off by default: they are sent to whichever agent you hand off to)</span></span>
+        </label>
+        <div class="settings-update-row settings-verify-row">
+          <input id="setting-verify-cmd" type="text" placeholder="Optional Compare verify command (e.g. npm test)" aria-label="Compare verify command" autocomplete="off" />
         </div>
       </div>
 
@@ -353,9 +435,9 @@
         <div class="section-label inline">Custom Playbooks</div>
         <div id="playbooks-list" class="playbooks-list"></div>
         <div class="playbook-add-row">
-          <input id="pb-cmd" type="text" placeholder="/workflow" />
-          <input id="pb-label" type="text" placeholder="Label" />
-          <select id="pb-mode">
+          <input id="pb-cmd" type="text" placeholder="/workflow" aria-label="Playbook command" />
+          <input id="pb-label" type="text" placeholder="Label" aria-label="Playbook label" />
+          <select id="pb-mode" aria-label="Playbook mode">
             <option value="chain">Chain</option>
             <option value="consensus">Consensus</option>
             <option value="compare">Compare</option>
@@ -367,8 +449,8 @@
       <div class="settings-diag-section">
         <div class="section-label inline">Updates &amp; Diagnostics</div>
         <div class="settings-update-row">
-          <input id="setting-update-repo" type="text" placeholder="GitHub repo (owner/repo)" autocomplete="off" />
-          <button type="button" id="btn-check-updates" class="btn-subtle">Check</button>
+          <span class="meta-line">Updates only come from the official Relay Hub releases and are checksum-verified before they run.</span>
+          <button type="button" id="btn-check-updates" class="btn-subtle">Check for updates</button>
         </div>
         <div class="settings-diag-row">
           <button type="button" id="btn-copy-diagnostics" class="btn-subtle">Copy Bug Report</button>
@@ -384,49 +466,78 @@
     </form>
   </dialog>
 
-  <!-- Handoff Packet Modal -->
-  <dialog id="handoff-dialog" class="dialog wide">
-    <div class="dialog-inner">
+  <!-- Send the conversation to a web chat, or bring its answer back -->
+  <dialog id="sendto-dialog" class="dialog" aria-labelledby="sendto-title" aria-describedby="sendto-lede">
+    <form id="sendto-form" class="dialog-inner">
       <div class="dialog-header">
-        <h2>Handoff Packet</h2>
-        <button type="button" id="btn-close-handoff" class="icon-btn" aria-label="Close">
+        <h2 id="sendto-title">Send to ChatGPT</h2>
+        <button type="button" id="btn-close-sendto" class="icon-btn" aria-label="Close">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke-linecap="round"></path>
           </svg>
         </button>
       </div>
-      <div id="handoff-preview-meta" class="handoff-meta-bar"></div>
-      <pre id="handoff-preview-json" class="code-viewer mono"></pre>
+      <p id="sendto-lede" class="dialog-lede"></p>
+      <label class="sendto-field">
+        <span id="sendto-label">What should it do?</span>
+        <textarea id="sendto-text" rows="3"></textarea>
+      </label>
+      <details id="sendto-preview" class="sendto-preview">
+        <summary id="sendto-preview-summary">See exactly what is sent</summary>
+        <pre id="sendto-preview-text" class="code-viewer mono"></pre>
+      </details>
       <div class="dialog-footer">
-        <button type="button" id="btn-copy-handoff" class="btn-subtle">Copy</button>
-        <button type="button" id="btn-done-handoff" class="btn-primary">Done</button>
+        <button type="button" id="btn-cancel-sendto" class="btn-subtle">Cancel</button>
+        <button type="button" id="btn-sendto-alt" class="btn-subtle hidden">Copy instead</button>
+        <button type="submit" id="btn-sendto-ok" class="btn-primary">Send</button>
       </div>
-    </div>
+    </form>
   </dialog>
 
   <!-- Connect Agents (Zero-Terminal Onboarding & 1-Click MCP Sync) -->
-  <dialog id="connect-dialog" class="dialog wide">
+  <dialog id="connect-dialog" class="dialog wide" aria-labelledby="connect-title">
     <div class="dialog-inner">
       <div class="dialog-header">
-        <h2>Connect Agents</h2>
+        <h2 id="connect-title">Connect Agents</h2>
         <button type="button" id="btn-close-connect" class="icon-btn" aria-label="Close">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke-linecap="round"></path>
           </svg>
         </button>
       </div>
+      <p class="dialog-lede">An agent is <strong>Ready</strong> only after Relay has sent it a test message and got a reply.</p>
 
       <div id="connect-agents-list" class="connect-agents-list"></div>
 
       <div class="connect-mcp-box">
         <div class="sync-block-head">
-          <span class="section-label inline">Installed Apps (Shared MCP Memory)</span>
-          <button type="button" id="btn-connect-sync-mcp" class="btn-primary">Sync All Apps</button>
+          <span class="section-label inline">Share Relay memory with your other apps</span>
+          <span class="connect-box-actions">
+            <button type="button" id="btn-connect-unsync-mcp" class="btn-subtle">Remove from apps</button>
+            <button type="button" id="btn-connect-sync-mcp" class="btn-primary">Add to apps</button>
+          </span>
         </div>
+        <p class="meta-line">Adds a <span class="mono">relay-hub</span> tool entry to the settings of the apps below, so they can read and save Relay's shared memory. A backup of each settings file is kept, and uninstalling Relay removes the entry again.</p>
         <div id="connect-mcp-grid" class="connect-mcp-grid"></div>
       </div>
 
+      <div class="connect-mcp-box">
+        <div class="sync-block-head">
+          <span class="section-label inline">Browser extension (optional)</span>
+          <button type="button" id="btn-show-pairing" class="btn-subtle" aria-expanded="false" aria-controls="pairing-code-row">Show pairing code</button>
+        </div>
+        <p class="meta-line">The Relay Web Bridge extension only talks to this Relay after you paste this code into its popup. Treat it like a password.</p>
+        <div id="pairing-code-row" class="code-snippet-box hidden">
+          <pre id="pairing-code" class="mono"></pre>
+          <button type="button" class="copy-btn" data-copy-target="pairing-code">Copy</button>
+        </div>
+      </div>
+
+      <div id="cli-update-results" class="cli-update-results hidden"></div>
+
       <div class="dialog-footer">
+        <button type="button" id="btn-connect-run-setup" class="btn-subtle">Run setup again</button>
+        <span class="footer-spacer"></span>
         <button type="button" id="btn-connect-update-clis" class="btn-subtle">Update CLIs</button>
         <button type="button" id="btn-connect-refresh" class="btn-subtle">Refresh</button>
         <button type="button" id="btn-done-connect" class="btn-primary">Done</button>
@@ -434,8 +545,42 @@
     </div>
   </dialog>
 
+  <!-- First-run setup: choose agents -> sign in to each in the browser -> prove each one answers -->
+  <dialog id="setup-dialog" class="dialog wide setup-dialog" aria-labelledby="setup-title" aria-describedby="setup-lede">
+    <div class="dialog-inner">
+      <div class="setup-head">
+        <ol class="setup-steps" aria-label="Setup progress">
+          <li data-setup-step="1"><span class="setup-step-num" aria-hidden="true">1</span>Choose agents</li>
+          <li data-setup-step="2"><span class="setup-step-num" aria-hidden="true">2</span>Sign in</li>
+          <li data-setup-step="3"><span class="setup-step-num" aria-hidden="true">3</span>Ready</li>
+        </ol>
+        <h2 id="setup-title" tabindex="-1">Set up Relay</h2>
+        <p id="setup-lede" class="dialog-lede"></p>
+      </div>
+      <div id="setup-body" class="setup-body"></div>
+      <div class="dialog-footer setup-footer">
+        <button type="button" id="btn-setup-skip" class="btn-subtle">Skip for now</button>
+        <span class="footer-spacer"></span>
+        <button type="button" id="btn-setup-back" class="btn-subtle hidden">Back</button>
+        <button type="button" id="btn-setup-next" class="btn-primary">Continue</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Confirmation for actions that cannot be undone -->
+  <dialog id="confirm-dialog" class="dialog confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <form method="dialog" class="dialog-inner">
+      <h2 id="confirm-title">Are you sure?</h2>
+      <p id="confirm-message" class="dialog-lede"></p>
+      <div class="dialog-footer">
+        <button type="submit" value="cancel" id="btn-confirm-cancel" class="btn-subtle">Cancel</button>
+        <button type="submit" value="ok" id="btn-confirm-ok" class="btn-danger">Delete</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Visual Diff Viewer Modal -->
-  <dialog id="diff-dialog" class="dialog wide">
+  <dialog id="diff-dialog" class="dialog wide" aria-labelledby="diff-dialog-title">
     <div class="dialog-inner">
       <div class="dialog-header">
         <h2 id="diff-dialog-title">Diff</h2>

@@ -1,11 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { DATA_DIR, ROOT_DIR, ensureDataDir } from '../config.mjs';
+import { DATA_DIR, ROOT_DIR, ensureDataDir, getAgyFamilies, loadConfig } from '../config.mjs';
 import { logEvent } from '../logger.mjs';
-import { resolveDirectCliSpawn } from '../onboarding.mjs';
+import { spawnAgentCli } from '../cli-resolve.mjs';
+import { withCliUse } from '../cli-gate.mjs';
+import { getUploadsDir } from '../uploads.mjs';
 import { detectUsageLimit } from '../usage-limits.mjs';
+import { isMac } from '../platform.mjs';
+import { killProcessTree } from '../process-tree.mjs';
+import { agyEmptyReplyMessage, agyPermissionNote, buildAgyArgs, createAgyReader, resolveAgyModel } from './antigravity.mjs';
 
 function ensureRelayMcpConfigFile() {
   ensureDataDir();
@@ -20,8 +24,46 @@ function ensureRelayMcpConfigFile() {
       },
     },
   };
-  fs.writeFileSync(cfgPath, JSON.stringify(payload, null, 2), 'utf8');
+  const next = JSON.stringify(payload, null, 2);
+  let current = null;
+  try {
+    current = fs.readFileSync(cfgPath, 'utf8');
+  } catch {
+    current = null;
+  }
+  // Parallel runs (compare / consensus) read this file while others start: only rewrite when
+  // it actually changed, and swap it in atomically so nobody sees a half-written file.
+  if (current !== next) {
+    const tmp = `${cfgPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, next, 'utf8');
+    fs.renameSync(tmp, cfgPath);
+  }
   return cfgPath;
+}
+
+/**
+ * Environment for a spawned agent CLI. Variables that tie a process to a *parent* Claude Code
+ * session are dropped so a nested CLI always starts as its own independent session.
+ */
+export function buildAgentEnv(extraEnv = {}, stripEnvKeys = []) {
+  const env = { ...process.env, ...extraEnv };
+  for (const key of Object.keys(env)) {
+    if (
+      key === 'CLAUDECODE' ||
+      key === 'CLAUDE_PID' ||
+      /^CLAUDE_CODE_(?:SESSION|CHILD|MESSAGING|ENTRYPOINT|STARTER)/.test(key)
+    ) {
+      delete env[key];
+    }
+  }
+  for (const k of stripEnvKeys) delete env[k];
+  if (isMac) {
+    // Claude Code finds its sign-in in the Keychain by this name.
+    const { username } = os.userInfo();
+    env.USER ||= username;
+    env.LOGNAME ||= username;
+  }
+  return env;
 }
 
 function cleanCliStderr(stderr) {
@@ -63,17 +105,32 @@ function formatToolDetail(toolName, input) {
   return name;
 }
 
+const GATE_ID = { agy: 'gemini' };
+const closing = new Set(); // CLIs that have answered and are shutting down
+
+/** Resolves once every CLI that already answered has really exited, or after `maxWaitMs`. */
+export async function waitForClosingClis(maxWaitMs = 4000) {
+  if (!closing.size) return;
+  let timer;
+  await Promise.race([Promise.all(closing), new Promise((done) => (timer = setTimeout(done, maxWaitMs)))]);
+  clearTimeout(timer);
+}
+
 function spawnJsonlCli(
   command,
   args,
-  { cwd, stdinText, onLine, onPlainChunk, signal, stripEnvKeys = [], extraEnv = {} }
+  { cwd, stdinText, onLine, onPlainChunk, signal, stripEnvKeys = [], extraEnv = {}, isFinalLine = null }
 ) {
   return new Promise((resolve, reject) => {
-    const childEnv = { ...process.env, ...extraEnv };
-    for (const k of stripEnvKeys) delete childEnv[k];
-    const target = resolveDirectCliSpawn(command, args);
-    const child = spawn(target.exe, target.args, {
-      cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
+    if (signal?.aborted) return reject(new Error('Aborted'));
+    const childEnv = buildAgentEnv(extraEnv, stripEnvKeys);
+    // Never fall back to the folder Relay itself runs in: the agent would edit Relay.
+    const folder = cwd || loadConfig().defaultWorkspace;
+    if (!fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
+      return reject(new Error(`The project folder was not found: ${folder}. Choose another one under Files, or connect the drive it is on.`));
+    }
+    const child = spawnAgentCli(command, args, {
+      cwd: folder,
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -82,34 +139,53 @@ function spawnJsonlCli(
     let rawStdout = '';
     let lineBuffer = '';
     let stderr = '';
+    let settled = false;
+    // Decoding must continue across chunks: a chunk can end in the middle of a Korean or
+    // accented letter, which would otherwise turn into replacement characters.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
 
+    let aborted = false;
     const onAbort = () => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      aborted = true;
+      killProcessTree(child);
     };
-    if (signal) {
-      if (signal.aborted) {
-        onAbort();
-        return reject(new Error('Aborted'));
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
     const processLine = (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
       if (onLine) {
-        onLine(trimmed);
+        try {
+          onLine(trimmed);
+        } catch (err) {
+          // One odd line (a tool printing "null") must not take Relay and every other chat down.
+          logEvent('warn', `cli:${command}`, 'Skipped an output line Relay could not read', err.message);
+        }
       } else {
         onPlainChunk?.(`${line}\n`);
       }
+      if (!settled && isFinalLine?.(trimmed)) finishEarly();
     };
 
-    child.stdout.on('data', (chunk) => {
-      const str = chunk.toString('utf8');
+    // The answer is complete once the CLI says so. Its own shutdown takes another second or two
+    // that nobody should wait for; it still counts as "in use" so an update cannot replace it.
+    const finishEarly = () => {
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      const closed = new Promise((done) => child.once('close', done));
+      const reaper = setTimeout(() => killProcessTree(child), 20000);
+      reaper.unref?.();
+      closing.add(closed);
+      closed.then(() => {
+        clearTimeout(reaper);
+        closing.delete(closed);
+      });
+      withCliUse(GATE_ID[command] || command, () => closed, { brief: true }).catch(() => {});
+      resolve({ rawStdout: rawStdout.trim(), stderr: cleanCliStderr(stderr) || stderr.trim(), exitCode: 0 });
+    };
+
+    child.stdout.on('data', (str) => {
       rawStdout += str;
       if (!onLine) {
         onPlainChunk?.(str);
@@ -122,7 +198,7 @@ function spawnJsonlCli(
     });
 
     child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString('utf8');
+      stderr += chunk;
     });
 
     child.on('error', (err) => {
@@ -132,7 +208,9 @@ function spawnJsonlCli(
     });
 
     child.on('close', (code) => {
+      if (settled) return;
       signal?.removeEventListener('abort', onAbort);
+      if (aborted) return reject(new Error('Aborted'));
       if (lineBuffer.trim()) processLine(lineBuffer);
       const cleanedStderr = cleanCliStderr(stderr) || stderr.trim();
       if (code !== 0 && !rawStdout.trim()) {
@@ -143,6 +221,9 @@ function spawnJsonlCli(
       resolve({ rawStdout: rawStdout.trim(), stderr: cleanedStderr, exitCode: code });
     });
 
+    // The CLI may exit before reading stdin (bad flag, not signed in); that must surface as
+    // its real exit error, not as an unhandled EPIPE.
+    child.stdin.on('error', () => {});
     if (stdinText) child.stdin.write(stdinText);
     child.stdin.end();
   });
@@ -174,6 +255,10 @@ function buildAttachmentNote(attachments = []) {
   return `Attached local files (inspect them directly as needed):\n${lines.join('\n')}\n\n`;
 }
 
+// Claude Code's own one-line sign-in notices ("Not logged in · Please run /login", "Invalid API
+// key · Please run /login"). When one of these is the whole output, nobody answered.
+const CLAUDE_SIGN_IN_NOTICE = /^[^\n]{0,160}Please run \/login[^\n]{0,40}$/i;
+
 export async function runClaudeCli({
   cliCommand = 'claude',
   model,
@@ -185,6 +270,7 @@ export async function runClaudeCli({
   onChunk,
   onActivity,
   signal,
+  waitForExit = false,
 }) {
   const mcpConfig = ensureRelayMcpConfigFile();
 
@@ -209,6 +295,12 @@ export async function runClaudeCli({
     '--mcp-config',
     mcpConfig,
   ];
+  // Claude waits for every connector and plugin tool server to connect before it reads the
+  // prompt: 6 to 20 s here, minutes when several start together, plus ~35k tokens of tool
+  // descriptions. So only Relay's own tools are loaded unless the user asks for the rest.
+  // Attached files are kept in Relay's own folder, outside the project.
+  if (attachments?.length) args.push('--add-dir', getUploadsDir());
+  if (!options.connectors) args.push('--strict-mcp-config');
   if (model && model !== 'auto' && model !== 'default') {
     args.push('--model', model);
   }
@@ -229,10 +321,12 @@ export async function runClaudeCli({
   const perm = options.permissionMode || 'default';
   if (perm === 'bypass') {
     args.push('--dangerously-skip-permissions');
-  } else if (perm === 'auto') {
-    args.push('--permission-mode', 'acceptEdits');
-  } else if (perm === 'plan') {
-    args.push('--permission-mode', 'plan');
+  } else {
+    // There is nobody at a prompt to approve an edit here: without acceptEdits Claude refuses
+    // every file change, while Codex and Antigravity can already edit inside the chat's folder.
+    args.push('--permission-mode', { auto: 'auto', plan: 'plan' }[perm] || 'acceptEdits');
+    // Relay's own tools are how an agent looks up what the others did.
+    args.push('--allowedTools', 'mcp__relay-hub');
   }
 
   if (options.worktree) args.push('--worktree');
@@ -245,18 +339,25 @@ export async function runClaudeCli({
   let detectedLimit = null;
   let resultIsError = false;
   let resultErrorText = '';
+  let syntheticText = '';
+  let syntheticError = '';
   let thinkingBuf = '';
   let lastThinkEmit = 0;
   let needParagraphSep = false;
 
   const finalPrompt = buildPowerDirective(options) + buildAttachmentNote(attachments) + prompt;
-  onActivity?.({ kind: 'phase', phase: 'reasoning', label: 'Starting Claude Code…' });
+  onActivity?.({
+    kind: 'phase',
+    phase: 'reasoning',
+    label: options.connectors ? 'Starting Claude Code and its connectors…' : 'Starting Claude Code…',
+  });
 
   const { stderr, exitCode } = await spawnJsonlCli(cliCommand, args, {
     cwd: workspacePath,
     stdinText: finalPrompt,
     signal,
     stripEnvKeys: ['ANTHROPIC_API_KEY'],
+    isFinalLine: (line) => !waitForExit && line.startsWith('{"type":"result"'),
     onLine: (line) => {
       let ev;
       try {
@@ -297,6 +398,20 @@ export async function runClaudeCli({
         if (lim) {
           detectedLimit = lim;
           onActivity?.({ kind: 'limit', phase: 'limit', label: `Usage limit · ${lim.resetText}`, detail: lim.reason });
+        }
+      }
+
+      // Claude keeps its thinking private but says how much there is: enough to show it is working.
+      if (ev.type === 'system' && ev.subtype === 'thinking_tokens' && ev.estimated_tokens > 0) {
+        const now = Date.now();
+        if (now - lastThinkEmit > 850) {
+          lastThinkEmit = now;
+          onActivity?.({
+            kind: 'thinking',
+            phase: 'reasoning',
+            label: `Reasoning… about ${Number(ev.estimated_tokens).toLocaleString('en-US')} tokens so far`,
+            ephemeral: true,
+          });
         }
       }
 
@@ -341,7 +456,16 @@ export async function runClaudeCli({
           }
         }
       } else if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+        // Claude Code reports its own failures ("Not logged in · Please run /login", "Invalid
+        // API key", an API error) as a made-up assistant message: model "<synthetic>", usually
+        // with an error code. That is not the model's answer and is never counted as one.
+        const synthetic = Boolean(ev.error) || ev.message?.model === '<synthetic>';
+        if (synthetic && ev.error) syntheticError = String(ev.error);
         for (const blk of ev.message.content) {
+          if (synthetic) {
+            if (blk.type === 'text' && blk.text) syntheticText = syntheticText ? `${syntheticText}\n${blk.text}` : blk.text;
+            continue;
+          }
           if (blk.type === 'tool_use') {
             const tName = blk.name || 'tool';
             const isSub = /^(?:Agent|Task|Subagent|invoke_subagent)$/i.test(tName);
@@ -380,6 +504,17 @@ export async function runClaudeCli({
 
   if (!detectedLimit && stderr) {
     detectedLimit = detectUsageLimit(stderr);
+  }
+
+  // An error with no real assistant output ("Not logged in · Please run /login", "Invalid API
+  // key", "model not available", ...) is a failure, never a reply to show as the answer.
+  const nothingFromTheModel = !streamedText && !assistantFallback;
+  if (nothingFromTheModel && !detectedLimit && (resultIsError || syntheticError)) {
+    throw new Error(resultErrorText || syntheticText || stderr || 'Claude Code returned an error.');
+  }
+  // Older CLI versions print the same sign-in notice without flagging it as an error.
+  if (nothingFromTheModel && !detectedLimit && CLAUDE_SIGN_IN_NOTICE.test((resultFallback || syntheticText).trim())) {
+    throw new Error((resultFallback || syntheticText).trim());
   }
 
   let finalText = streamedText;
@@ -436,6 +571,7 @@ export async function runCodexCli({
   onChunk,
   onActivity,
   signal,
+  waitForExit = false,
   _retriedDefaultModel = false,
 }) {
   const args = ['exec', '--skip-git-repo-check', '--json'];
@@ -454,7 +590,9 @@ export async function runCodexCli({
     max: 'max',
   };
   if (codexEffortMap[effectiveThinking]) {
-    args.push('-c', `model_reasoning_effort="${codexEffortMap[effectiveThinking]}"`);
+    // Unquoted on purpose: Codex treats a value that is not valid TOML as a plain string,
+    // and an argument without quotes is safe on every launch path.
+    args.push('-c', `model_reasoning_effort=${codexEffortMap[effectiveThinking]}`);
   }
 
   for (const att of attachments || []) {
@@ -467,7 +605,7 @@ export async function runCodexCli({
   if (perm === 'bypass') {
     args.push('--dangerously-bypass-approvals-and-sandbox');
   } else if (perm === 'auto') {
-    args.push('--sandbox', 'workspace-write', '--approve-for-me');
+    args.push('--approve-for-me'); // brings its own workspace-write sandbox; Codex refuses both together
   } else if (perm === 'plan') {
     args.push('--sandbox', 'read-only');
   } else {
@@ -509,6 +647,7 @@ export async function runCodexCli({
       stdinText: finalPrompt,
       signal,
       stripEnvKeys: codexStrip,
+      isFinalLine: (line) => !waitForExit && line.startsWith('{"type":"turn.completed"'),
       onLine: (line) => {
         let ev;
         try {
@@ -658,6 +797,20 @@ export async function runCodexCli({
   };
 }
 
+// Google ended the Gemini CLI's "Sign in with Google" for personal accounts (the CLI answers
+// "This client is no longer supported for Gemini Code Assist for individuals"). A Gemini API key
+// still works, and so do Workspace / Cloud accounts that set GOOGLE_CLOUD_PROJECT.
+const GEMINI_PERSONAL_SIGN_IN_ENDED =
+  'Google no longer supports the Gemini CLI sign-in for personal Google accounts. Open Connect → Antigravity (Gemini) → "Use a free API key" and paste a Gemini API key. (Google Workspace or Cloud accounts: set GOOGLE_CLOUD_PROJECT.)';
+const GEMINI_CHECK_CONNECT = 'Open Connect to check the Antigravity (Gemini) connection.';
+
+/** The friendly explanation, with the CLI's own words kept for the "Technical details" view. */
+function geminiPersonalSignInEnded(cliText) {
+  const err = new Error(GEMINI_PERSONAL_SIGN_IN_ENDED);
+  err.detail = String(cliText || '').trim().slice(0, 600);
+  return err;
+}
+
 export async function runGeminiCli({
   cliCommand = 'gemini',
   model,
@@ -753,9 +906,7 @@ export async function runGeminiCli({
   } catch (err) {
     const msg = String(err?.message || '');
     if (/no longer supported for Gemini Code Assist for individuals/i.test(msg)) {
-      throw new Error(
-        'Google deprecated Gemini CLI personal OAuth without a GCP project. Click Connect → Antigravity → Get Free API Key (Google AI Studio) or Open Web.'
-      );
+      throw geminiPersonalSignInEnded(msg);
     }
     throw err;
   }
@@ -771,17 +922,15 @@ export async function runGeminiCli({
 
   const combinedErr = `${lastErrorMsg} ${stderrText}`.trim();
   if (!finalText && /no longer supported for Gemini Code Assist for individuals/i.test(combinedErr)) {
-    throw new Error(
-      'Google deprecated Gemini CLI personal OAuth without a GCP project. Click Connect → Antigravity → Get Free API Key (Google AI Studio) or Open Web.'
-    );
+    throw geminiPersonalSignInEnded(combinedErr);
   }
   if (!finalText && !detectedLimit) {
     throw new Error(
       lastErrorMsg ||
         stderrText ||
         (exitCode !== 0
-          ? `Gemini CLI exited with code ${exitCode}. Click Connect → Antigravity → Get Free API Key or Open Web.`
-          : 'Gemini CLI returned no output. Click Connect → Antigravity → Get Free API Key or Open Web.')
+          ? `Gemini CLI exited with code ${exitCode}. ${GEMINI_CHECK_CONNECT}`
+          : `Gemini CLI returned no output. ${GEMINI_CHECK_CONNECT}`)
     );
   }
 
@@ -793,5 +942,58 @@ export async function runGeminiCli({
     mode: 'cli',
     model: `${model || 'gemini-cli'} · ${tags.join(' · ')}`,
     usageLimit: detectedLimit,
+  };
+}
+
+/** Antigravity's own CLI (agy). Same contract as the other run…Cli functions. */
+export async function runAntigravityCli({
+  model,
+  thinking = 'high',
+  options = {},
+  attachments = [],
+  prompt,
+  workspacePath,
+  onChunk,
+  onActivity,
+  signal,
+  waitForExit = false,
+}) {
+  const effort = options.ultraCode ? 'max' : thinking;
+  const permission = options.permissionMode || 'default';
+  const args = buildAgyArgs({
+    model,
+    thinking: effort,
+    permission,
+    sandbox: Boolean(options.sandbox),
+    families: getAgyFamilies(),
+  });
+  const content =
+    buildPowerDirective(options) + buildAttachmentNote(attachments) + agyPermissionNote(permission) + prompt;
+  const reader = createAgyReader({ onChunk, onActivity });
+  onActivity?.({ kind: 'phase', phase: 'reasoning', label: 'Starting Antigravity…' });
+
+  const { stderr, exitCode } = await spawnJsonlCli('agy', args, {
+    cwd: workspacePath,
+    stdinText: `${JSON.stringify({ event: 'user', message: { content } })}\n`,
+    onLine: (line) => reader.push(line),
+    isFinalLine: (line) => !waitForExit && line.startsWith('{"event":"result"') && line.includes('"status":"SUCCESS"'),
+    signal,
+  });
+
+  const end = reader.finish();
+  const usageLimit = end.usageLimit || (end.text ? null : detectUsageLimit(stderr));
+  if (!end.text && !usageLimit) throw new Error(agyEmptyReplyMessage(end, stderr));
+  // Half an answer followed by an error is still an error the user has to know about.
+  if (end.text && (end.failed || exitCode !== 0) && !usageLimit) {
+    const note = `\n\n**Antigravity stopped early:** ${agyEmptyReplyMessage(end, stderr)}`;
+    onChunk?.(note);
+    end.text += note;
+  }
+  const slug = resolveAgyModel(model, effort, getAgyFamilies());
+  return {
+    text: end.text || `Stopped due to an Antigravity usage limit (${usageLimit.resetText}).`,
+    mode: 'cli',
+    model: [slug || 'antigravity', permission !== 'default' ? permission : ''].filter(Boolean).join(' · '),
+    usageLimit: usageLimit || null,
   };
 }

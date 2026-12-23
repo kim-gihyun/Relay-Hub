@@ -9,6 +9,16 @@ const TAB_TTL_MS = 28000;
 const liveTabs = new Map(); // key: `${platform}:${tabId}` -> { platform, agentId, tabId, title, url, lastSeen }
 const pendingJobs = new Map(); // jobId -> { id, agentId, platform, prompt, status, createdAt, resolve, reject, timer }
 
+// The only web chat platforms the browser extension may report. A platform name
+// ends up in a file name and in stored labels, so it is matched exactly, never trusted.
+const WEB_PLATFORMS = ['chatgpt', 'claude', 'gemini'];
+
+/** Returns 'chatgpt' | 'claude' | 'gemini', or null for anything else. */
+export function normalizeWebPlatform(platform) {
+  const low = String(platform || '').toLowerCase().replace(/-web$/, '');
+  return WEB_PLATFORMS.includes(low) ? low : null;
+}
+
 export function webPlatformToAgent(platform) {
   const low = String(platform || '').toLowerCase();
   if (low.includes('claude')) return 'claude';
@@ -31,16 +41,21 @@ function pruneStaleTabs() {
   }
 }
 
-export function recordWebTabHeartbeat({ platform, tabId = 'default', title = '', url = '' }) {
-  const norm = String(platform || '').toLowerCase();
-  const agentId = webPlatformToAgent(norm);
+export function recordWebTabHeartbeat({ platform, tabId = 'default', title = '', url = '' } = {}) {
+  const norm = normalizeWebPlatform(platform);
+  const agentId = norm ? webPlatformToAgent(norm) : null;
   if (!agentId) return { ok: false, error: 'Unsupported web platform' };
   pruneStaleTabs();
-  const key = `${norm}:${tabId}`;
+  const safeTabId = String(tabId || 'default').replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 64) || 'default';
+  const key = `${norm}:${safeTabId}`;
+  // A handful of tabs is normal; cap the map so a misbehaving client cannot grow it forever.
+  if (!liveTabs.has(key) && liveTabs.size >= 40) {
+    return { ok: false, error: 'Too many connected tabs' };
+  }
   liveTabs.set(key, {
     platform: norm,
     agentId,
-    tabId: String(tabId),
+    tabId: safeTabId,
     title: String(title || '').slice(0, 140),
     url: String(url || '').slice(0, 260),
     lastSeen: Date.now(),
@@ -122,8 +137,8 @@ export function enqueueWebJob({ agentId, prompt, signal, onActivity, timeoutMs =
 }
 
 export function claimNextWebJob(platform) {
-  const norm = String(platform || '').toLowerCase();
-  const targetAgent = webPlatformToAgent(norm);
+  const norm = normalizeWebPlatform(platform);
+  const targetAgent = norm ? webPlatformToAgent(norm) : null;
   if (!targetAgent) return null;
   for (const job of pendingJobs.values()) {
     if (job.agentId === targetAgent && job.status === 'queued') {
@@ -136,13 +151,20 @@ export function claimNextWebJob(platform) {
 }
 
 export function completeWebJob(jobId, { text = '', error = null } = {}) {
-  const job = pendingJobs.get(jobId);
+  const job = pendingJobs.get(String(jobId || ''));
   if (!job) return { ok: false, error: 'Job not found or already finished' };
+  // Only a job that a tab actually claimed can be completed.
+  if (job.status !== 'running') return { ok: false, error: 'Job has not been claimed by a tab' };
   if (error) {
-    job.reject(new Error(String(error)));
+    job.reject(new Error(String(error).slice(0, 500)));
     return { ok: true, status: 'failed' };
   }
-  job.resolve({ text: String(text || '').trim(), mode: 'web', model: `${job.platform}-web` });
+  const clean = String(text || '').trim().slice(0, 400000);
+  if (!clean) {
+    job.reject(new Error(`The ${job.platform} web tab returned an empty reply.`));
+    return { ok: true, status: 'failed' };
+  }
+  job.resolve({ text: clean, mode: 'web', model: `${job.platform}-web` });
   return { ok: true, status: 'completed' };
 }
 
@@ -150,18 +172,24 @@ export function completeWebJob(jobId, { text = '', error = null } = {}) {
  * Persists a passive-synced web conversation (ChatGPT / Claude / Gemini web) locally
  * and indexes it in SQLite external_sessions so CLI agents & Relay Hub can search and continue it.
  */
-export function saveWebExternalSession(store, { sourcePlatform, title, url, turns = [] }) {
+export function saveWebExternalSession(store, { sourcePlatform, title, url, turns = [] } = {}) {
+  const basePlatform = normalizeWebPlatform(sourcePlatform);
+  if (!basePlatform) return null;
+  const normPlatform = `${basePlatform}-web`;
+
   ensureDataDir();
   const webDir = path.join(DATA_DIR, 'web-sessions');
   fs.mkdirSync(webDir, { recursive: true });
 
-  const normPlatform = String(sourcePlatform || 'web').toLowerCase().endsWith('-web')
-    ? String(sourcePlatform).toLowerCase()
-    : `${String(sourcePlatform || 'web').toLowerCase()}-web`;
+  const rawUrl = String(url || '').slice(0, 600);
+  url = /^https:\/\/[^\s`<>"']+$/i.test(rawUrl) ? rawUrl : '';
+  title = String(title || '');
 
   const stableKey = url && !/\/$/i.test(url) ? url : `${normPlatform}:${title || 'chat'}`;
   const hash = crypto.createHash('sha1').update(stableKey).digest('hex').slice(0, 14);
+  // File name is built only from the whitelisted platform and a hex digest.
   const rawPath = path.join(webDir, `${normPlatform}_${hash}.json`);
+  if (path.dirname(path.resolve(rawPath)) !== path.resolve(webDir)) return null;
 
   const cleanTurns = (Array.isArray(turns) ? turns : [])
     .filter((t) => t?.content && String(t.content).trim())
@@ -180,7 +208,9 @@ export function saveWebExternalSession(store, { sourcePlatform, title, url, turn
     updatedAt: new Date().toISOString(),
     messages: cleanTurns,
   };
-  fs.writeFileSync(rawPath, JSON.stringify(payload, null, 2), 'utf8');
+  const tmpPath = `${rawPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmpPath, rawPath);
 
   const lastTurn = cleanTurns[cleanTurns.length - 1];
   return store.upsertExternalSession({

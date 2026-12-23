@@ -28,7 +28,7 @@ export function saveUploadedAttachment({ name, mimeType, dataBase64 }) {
   const id = `att_${crypto.randomBytes(5).toString('hex')}`;
   const fileName = `${id}_${safeName}`;
   const fullPath = path.join(getUploadsDir(), fileName);
-  fs.writeFileSync(fullPath, buf);
+  fs.writeFileSync(fullPath, buf, { mode: 0o600 });
 
   const resolvedMime = mimeType || inferMime(safeName);
   const isImage = IMAGE_MIMES.has(resolvedMime);
@@ -45,12 +45,16 @@ export function saveUploadedAttachment({ name, mimeType, dataBase64 }) {
 }
 
 export function loadAttachmentPayload(att) {
-  if (!att?.path || !fs.existsSync(att.path)) return null;
-  const buf = fs.readFileSync(att.path);
+  // Only files that were attached in Relay: the path comes back from the window.
+  const found = att?.path ? resolveUploadFilePath(path.basename(String(att.path))) : null;
+  if (!found) return null;
+  const filePath = found.full;
+  const buf = fs.readFileSync(filePath);
   const isImage = Boolean(att.isImage || IMAGE_MIMES.has(att.mimeType));
   if (isImage) {
     return {
       ...att,
+      filePath,
       isImage: true,
       base64: buf.toString('base64'),
     };
@@ -58,6 +62,7 @@ export function loadAttachmentPayload(att) {
   const text = buf.subarray(0, 24000).toString('utf8');
   return {
     ...att,
+    filePath,
     isImage: false,
     text,
     truncated: buf.byteLength > 24000,
@@ -67,7 +72,7 @@ export function loadAttachmentPayload(att) {
 export function resolveUploadFilePath(fileName) {
   const safe = path.basename(String(fileName || ''));
   const full = path.join(getUploadsDir(), safe);
-  if (!fs.existsSync(full)) return null;
+  if (!fs.statSync(full, { throwIfNoEntry: false })?.isFile()) return null;
   return { full, mimeType: inferMime(safe) };
 }
 

@@ -1,0 +1,50 @@
+name: Bug report
+description: Something in Relay Hub does not work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Relay Hub. For a security problem, do not use this form. Use the private "Report a vulnerability" form on the Security tab instead.
+  - type: input
+    id: version
+    attributes:
+      label: Relay Hub version
+      description: Shown in Settings, or in the bug report below.
+      placeholder: "0.8.0"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows or macOS version
+      placeholder: "Windows 11 24H2, or macOS 26.1 on Apple silicon"
+    validations:
+      required: true
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Which agent
+      multiple: true
+      options:
+        - Claude Code
+        - Codex
+        - Gemini / Antigravity
+        - Browser extension
+        - None / not agent-related
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: bug-report
+    attributes:
+      label: Copy Bug Report output
+      description: |
+        In Relay, open Settings and press Copy Bug Report, then paste it here. Relay already removes known secret formats, but skim it before posting and delete anything private, such as names, paths or project titles.
+      render: json

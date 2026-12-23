@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
 import { openDb } from './db.mjs';
 import { scrubSecrets } from './scrubber.mjs';
 import { DATA_DIR } from './config.mjs';
+import { appPaths, isMainModule, isWin } from './platform.mjs';
+import { fitToBudget } from './text-budget.mjs';
 
 function safeStat(p) {
   try {
@@ -105,6 +106,10 @@ function scanClaudeCodeSessions(store) {
     }
 
     for (const file of files) {
+      if (store.unchanged(file)) {
+        count += 1;
+        continue;
+      }
       const lines = readTailLines(file.full, 56000);
       let firstUser = '';
       let lastText = '';
@@ -297,6 +302,10 @@ function scanCodexSessions(store) {
       const idMatch = file.name.match(/([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$/i);
       const extId = idMatch ? idMatch[1] : file.name;
       if (seen.has(extId)) continue;
+      if (store.unchanged(file)) {
+        count += 1;
+        continue;
+      }
       const lines = readTailLines(file.full, 48000);
       let title = '';
       let snippet = '';
@@ -330,8 +339,20 @@ function scanCodexSessions(store) {
   return count;
 }
 
+// The Antigravity app and its command line keep their chats in sibling folders.
+const AGY_HOMES = ['antigravity', 'antigravity-cli'];
+
+function agyBrainDir(conversationId) {
+  const dirs = AGY_HOMES.map((home) => path.join(os.homedir(), '.gemini', home, 'brain', conversationId));
+  return dirs.find((dir) => fs.existsSync(dir)) || dirs[0];
+}
+
 function scanAntigravitySessions(store) {
-  const agyBase = path.join(os.homedir(), '.gemini', 'antigravity');
+  return AGY_HOMES.reduce((n, home) => n + scanAntigravityHome(store, home), 0);
+}
+
+function scanAntigravityHome(store, home) {
+  const agyBase = path.join(os.homedir(), '.gemini', home);
   const brainBase = path.join(agyBase, 'brain');
   if (!fs.existsSync(agyBase)) return 0;
 
@@ -410,6 +431,10 @@ function scanAntigravitySessions(store) {
     }
 
     for (const conv of convDirs) {
+      if (store.unchanged(conv)) {
+        count += 1;
+        continue;
+      }
       const lines = readTailLines(conv.full, 48000);
       let firstUser = '';
       let lastText = '';
@@ -475,6 +500,10 @@ function scanGeminiCliSessions(store) {
   walk(base, 0);
 
   for (const file of found.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 15)) {
+    if (store.unchanged(file)) {
+      count += 1;
+      continue;
+    }
     try {
       const parsed = JSON.parse(fs.readFileSync(file.full, 'utf8'));
       const msgs = Array.isArray(parsed.messages) ? parsed.messages : [];
@@ -509,8 +538,7 @@ function scanGeminiCliSessions(store) {
 }
 
 function scanClaudeCoworkSessions(store) {
-  const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-  const base = path.join(appData, 'Claude', 'local-agent-mode-sessions');
+  const base = path.join(appPaths().claudeDesktop, 'local-agent-mode-sessions');
   if (!fs.existsSync(base)) return 0;
 
   let count = 0;
@@ -637,11 +665,20 @@ function scanWebBridgeSessions(store) {
  * Reads concise, secret-scrubbed digests of each agent's native persistent memory files
  * (Claude Code CLAUDE.md + project memories, Codex MEMORY.md + AGENTS.md, Gemini GEMINI.md).
  */
-export function readNativeAgentMemories({ maxPerSource = 1400 } = {}) {
+/**
+ * Reads the agents' own memory / instruction files.
+ *
+ * With `workspacePath` given (even null) the result is scoped for a handoff: the global
+ * instruction files plus memory that belongs to *that* project only - notes from unrelated
+ * projects are never mixed into another project's context. Without it, everything is listed
+ * (used by the explicit "agent memories" view).
+ */
+export function readNativeAgentMemories({ maxPerSource = 1400, workspacePath } = {}) {
   const home = os.homedir();
   const items = [];
+  const scoped = workspacePath !== undefined;
 
-  const addFile = (agent, label, filePath) => {
+  const addFile = (agent, label, filePath, scope = 'global') => {
     if (!fs.existsSync(filePath)) return;
     try {
       const raw = fs.readFileSync(filePath, 'utf8').trim();
@@ -650,6 +687,7 @@ export function readNativeAgentMemories({ maxPerSource = 1400 } = {}) {
       items.push({
         agent,
         label,
+        scope,
         path: filePath,
         excerpt: scrubbed,
         truncated: raw.length > maxPerSource,
@@ -664,12 +702,21 @@ export function readNativeAgentMemories({ maxPerSource = 1400 } = {}) {
   const claudeProjects = path.join(home, '.claude', 'projects');
   if (fs.existsSync(claudeProjects)) {
     try {
-      for (const d of fs.readdirSync(claudeProjects, { withFileTypes: true }).slice(0, 12)) {
-        if (!d.isDirectory()) continue;
+      // Claude Code names a project folder after its path with every non-alphanumeric as "-".
+      const onDisk = (p) => (!isWin && fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(String(p)));
+      const wantedSlug = workspacePath
+        ? onDisk(workspacePath).replace(/[^a-zA-Z0-9]/g, '-').toLowerCase()
+        : null;
+      const projectDirs = fs
+        .readdirSync(claudeProjects, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .filter((d) => (scoped ? Boolean(wantedSlug) && d.name.toLowerCase() === wantedSlug : true))
+        .slice(0, scoped ? 1 : 12);
+      for (const d of projectDirs) {
         const memDir = path.join(claudeProjects, d.name, 'memory');
         if (!fs.existsSync(memDir)) continue;
         for (const f of fs.readdirSync(memDir).filter((n) => n.endsWith('.md')).slice(0, 5)) {
-          addFile('claude', `Claude memory (${f})`, path.join(memDir, f));
+          addFile('claude', `Claude memory (${f})`, path.join(memDir, f), 'project');
         }
       }
     } catch {
@@ -686,9 +733,9 @@ export function readNativeAgentMemories({ maxPerSource = 1400 } = {}) {
   addFile('gemini', 'GEMINI.md', path.join(home, '.gemini', 'GEMINI.md'));
 
   // Claude Cowork project cache memories
-  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
-  const coworkBase = path.join(appData, 'Claude', 'local-agent-mode-sessions');
-  if (fs.existsSync(coworkBase)) {
+  const coworkBase = path.join(appPaths().claudeDesktop, 'local-agent-mode-sessions');
+  // Cowork memories are not tied to a folder Relay can match, so they stay out of scoped reads.
+  if (!scoped && fs.existsSync(coworkBase)) {
     try {
       const foundMem = [];
       const walkMem = (dir, depth) => {
@@ -702,7 +749,7 @@ export function readNativeAgentMemories({ maxPerSource = 1400 } = {}) {
         }
       };
       walkMem(coworkBase, 0);
-      foundMem.forEach((p, idx) => addFile('claude', `Claude Cowork Memory #${idx + 1}`, p));
+      foundMem.forEach((p, idx) => addFile('claude', `Claude Cowork Memory #${idx + 1}`, p, 'project'));
     } catch {
       // ignore
     }
@@ -711,7 +758,70 @@ export function readNativeAgentMemories({ maxPerSource = 1400 } = {}) {
   return items;
 }
 
-export function harvestExternalSessions(store) {
+// What every prompt Relay sends to a CLI contains. The CLIs log those runs like any chat of
+// yours; importing them back would offer Relay's own work as "another chat" to pull in.
+const RELAY_RUN_MARK = /# Relay Cross-Agent Handoff Context|Connection check from Relay Hub|# Split work: /;
+const RELAY_CHECK_DIR = /RelayHub[\\/-]data[\\/-]connection-check/i;
+const headIsRelay = new Map(); // file -> verdict; the start of a log never changes
+
+function startsAsRelayRun(file) {
+  if (!file || !/\.jsonl?$/i.test(file)) return false;
+  if (headIsRelay.has(file)) return headIsRelay.get(file);
+  let verdict = false;
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(400_000);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      verdict = RELAY_RUN_MARK.test(buf.toString('utf8', 0, n));
+      if (!verdict && n < 20_000) return false; // just started: look again next time
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+  headIsRelay.set(file, verdict);
+  return verdict;
+}
+
+const importMemory = new WeakMap(); // store -> what is already imported, so a scan only does what changed
+
+/** The store as the scanners see it: no Relay runs in, no pointless writes. */
+function importFilter(store) {
+  if (!importMemory.has(store)) importMemory.set(store, { saved: new Map(), files: new Map() });
+  const { saved: lastSaved, files } = importMemory.get(store);
+  return {
+    /** True when this log has not changed since the last scan (reading it again is wasted). */
+    unchanged(file) {
+      const same = files.get(file.full) === file.mtimeMs;
+      files.set(file.full, file.mtimeMs);
+      return same;
+    },
+    upsertExternalSession(session) {
+      const { sourcePlatform, externalId } = session;
+      if (
+        RELAY_CHECK_DIR.test(`${session.workspacePath} ${session.rawPath}`) ||
+        RELAY_RUN_MARK.test(`${session.title} ${session.snippet}`) ||
+        startsAsRelayRun(session.rawPath)
+      ) {
+        const key = `${sourcePlatform}:${externalId}`;
+        if (lastSaved.get(key) !== 'relay') store.deleteExternalSession(sourcePlatform, externalId);
+        lastSaved.set(key, 'relay');
+        return null;
+      }
+      const key = `${sourcePlatform}:${externalId}`;
+      const now = JSON.stringify(session);
+      if (lastSaved.get(key) === now) return null;
+      lastSaved.set(key, now);
+      return store.upsertExternalSession(session);
+    },
+    listExternalSessions: (...args) => store.listExternalSessions(...args),
+  };
+}
+
+export function harvestExternalSessions(realStore) {
+  const store = importFilter(realStore);
   const claudeCount = scanClaudeCodeSessions(store);
   const claudeCoworkCount = scanClaudeCoworkSessions(store);
   const codexCount = scanCodexSessions(store);
@@ -730,7 +840,14 @@ export function harvestExternalSessions(store) {
   };
 }
 
-export function extractExternalSessionContext(session, maxTurns = 12) {
+/** The newest messages whole where they fit, line breaks and code intact. */
+function formatTranscript(messages) {
+  const { kept, dropped } = fitToBudget(messages, { total: 40000, newest: 20000, older: 5000 });
+  const skipped = dropped ? `\n(${dropped} earlier messages left out)` : '';
+  return `### Conversation (oldest first)${skipped}\n${kept.map((m) => `\n**${m.role}:**\n${m.text}`).join('\n')}`;
+}
+
+export function extractExternalSessionContext(session, maxTurns = 40) {
   if (!session) return '';
   const sections = [];
 
@@ -748,7 +865,7 @@ export function extractExternalSessionContext(session, maxTurns = 12) {
 
   // 2. If Antigravity conversation, check for markdown artifacts in brain/<id>/
   if (session.source_platform === 'antigravity' && session.external_id) {
-    const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', session.external_id);
+    const brainDir = agyBrainDir(session.external_id);
     if (fs.existsSync(brainDir)) {
       try {
         const mdFiles = fs
@@ -777,14 +894,14 @@ export function extractExternalSessionContext(session, maxTurns = 12) {
           const msgs = Array.isArray(parsed.messages) ? parsed.messages : [];
           const extracted = msgs
             .slice(-maxTurns)
-            .map((m) => `[${m.type || m.role || 'entry'}]: ${extractTextContent(m.content || m.text).slice(0, 600)}`)
-            .filter(Boolean);
-          if (extracted.length) sections.push(`### Recent Turns\n${extracted.join('\n')}`);
+            .map((m) => ({ role: m.type || m.role || 'entry', text: extractTextContent(m.content || m.text).trim() }))
+            .filter((m) => m.text);
+          if (extracted.length) sections.push(formatTranscript(extracted));
         } catch {
           // ignore
         }
       } else {
-        const lines = readTailLines(session.raw_path, 96000);
+        const lines = readTailLines(session.raw_path, 3_000_000);
         const extracted = [];
         for (const line of lines) {
           try {
@@ -811,14 +928,14 @@ export function extractExternalSessionContext(session, maxTurns = 12) {
               rec.text ||
               '';
             if (text && text.trim()) {
-              extracted.push(`[${roleLabel}]: ${text.replace(/\s+/g, ' ').trim().slice(0, 650)}`);
+              extracted.push({ role: roleLabel, text: text.trim() });
             }
           } catch {
             // ignore
           }
         }
         const slice = extracted.slice(-maxTurns);
-        if (slice.length) sections.push(`### Recent Transcript\n${slice.join('\n')}`);
+        if (slice.length) sections.push(formatTranscript(slice));
       }
     }
   }
@@ -844,8 +961,8 @@ const STOP_WORDS = new Set([
 
 const MODEL_HINTS = [
   { re: /\bfable\b/i, agent: 'claude', model: 'claude-fable-5-2' },
-  { re: /\bopus\b/i, agent: 'claude', model: 'claude-opus-5-5' },
-  { re: /\bsonnet\b/i, agent: 'claude', model: 'claude-sonnet-5-5' },
+  { re: /\bopus\b/i, agent: 'claude', model: 'claude-opus-5-6' },
+  { re: /\bsonnet\b/i, agent: 'claude', model: 'claude-sonnet-5-6' },
   { re: /\bhaiku\b/i, agent: 'claude', model: 'claude-haiku-5-5' },
   { re: /\bastra\b/i, agent: 'codex', model: 'gpt-6.3-astra' },
   { re: /\bsol\b/i, agent: 'codex', model: 'gpt-6.2-sol' },
@@ -888,6 +1005,13 @@ export function detectCrossChatHandoffIntent(rawPrompt) {
     );
 
   if (!slashContinue && !naturalMatch) return null;
+
+  // "the spec from this chat" and "continue where you left off" are about the open chat.
+  const chatWord = /\b(chats?|sessions?|conversations?|threads?)\b/i;
+  const aboutThisChat = /\b(?:this|current|our|the same|the)\s+(?:chat|session|conversation|thread)\b/i.test(prompt);
+  const platformNamed = Boolean(normalizeSourcePlatform(prompt));
+  if (!slashContinue && !platformNamed && (aboutThisChat || !chatWord.test(prompt))) return null;
+  if (!slashContinue && /\b(?:from|in)\s+this\s+(?:chat|session|conversation|thread)\b/i.test(prompt)) return null;
 
   let sourceSegment = slashContinue ? slashContinue[1] : prompt;
   // If prompt has a numbered list or newline, keep the first line/clause as the primary source segment
@@ -962,6 +1086,8 @@ export function detectCrossChatHandoffIntent(rawPrompt) {
     .filter((w) => w.length >= 2 && !STOP_WORDS.has(w) && w !== 'cowork' && w !== 'work' && w !== 'web');
 
   return {
+    // False for "continue from Codex": that can also mean Codex's last reply in the open chat.
+    namesAChat: Boolean(slashContinue) || chatWord.test(prompt) || /\(\s*from\b/i.test(prompt),
     sourcePlatform,
     queryTokens: tokens,
     rawQuery: tokens.join(' '),
@@ -997,7 +1123,7 @@ function deepScoreSessionContent(session, tokens) {
   if (!tokens.length) return 0;
   let haystack = '';
   if (session.source_platform === 'antigravity' && session.external_id) {
-    const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', session.external_id);
+    const brainDir = agyBrainDir(session.external_id);
     if (fs.existsSync(brainDir)) {
       try {
         for (const f of fs.readdirSync(brainDir).filter((n) => n.endsWith('.md')).slice(0, 3)) {
@@ -1021,9 +1147,9 @@ function deepScoreSessionContent(session, tokens) {
   return score;
 }
 
-export function searchExternalSessions(store, query = '', { platform = null, limit = 20, deep = false } = {}) {
+export function searchExternalSessions(store, query = '', { platform = null, limit = 20, deep = false, harvest = true } = {}) {
   let sessions = store.listExternalSessions(80);
-  if (!sessions.length) {
+  if (!sessions.length && harvest) {
     harvestExternalSessions(store);
     sessions = store.listExternalSessions(80);
   }
@@ -1067,52 +1193,54 @@ export function searchExternalSessions(store, query = '', { platform = null, lim
   return scored.slice(0, limit).map((x) => ({ ...x.session, matchScore: x.score }));
 }
 
-export function findMatchingExternalSession(store, intent) {
+export async function findMatchingExternalSession(store, intent, { harvest = () => harvestExternalSessions(store) } = {}) {
   if (!intent) return null;
+  if (!store.listExternalSessions(1).length) await harvest();
   let hits = searchExternalSessions(store, intent.rawQuery, {
     platform: intent.sourcePlatform,
     limit: 5,
     deep: true,
+    harvest: false,
   });
   if (!hits.length && intent.sourcePlatform) {
-    harvestExternalSessions(store);
+    await harvest();
     hits = searchExternalSessions(store, intent.rawQuery, {
       platform: intent.sourcePlatform,
       limit: 5,
       deep: true,
+      harvest: false,
     });
   }
   if (!hits.length && intent.sourcePlatform && !intent.queryTokens.length) {
-    hits = searchExternalSessions(store, '', { platform: intent.sourcePlatform, limit: 1 });
+    hits = searchExternalSessions(store, '', { platform: intent.sourcePlatform, limit: 1, harvest: false });
   }
   if (!hits.length && intent.queryTokens.length) {
-    hits = searchExternalSessions(store, intent.rawQuery, { platform: null, limit: 3, deep: true });
+    hits = searchExternalSessions(store, intent.rawQuery, { platform: null, limit: 3, deep: true, harvest: false });
   }
   return hits[0] || null;
 }
 
-export function findAllMatchingExternalSessions(store, intent) {
+/** `harvest` looks for chats that are not imported yet; the server passes one that does not block. */
+export async function findAllMatchingExternalSessions(store, intent, options) {
   if (!intent) return [];
   const results = [];
   const seenIds = new Set();
-  const tryAdd = (subIntent) => {
-    const hit = findMatchingExternalSession(store, subIntent);
+  const tryAdd = async (subIntent) => {
+    const hit = await findMatchingExternalSession(store, subIntent, options);
     if (hit && !seenIds.has(hit.id)) {
       seenIds.add(hit.id);
       results.push(hit);
     }
   };
-  tryAdd(intent);
+  await tryAdd(intent);
   for (const extra of intent.extraRefs || []) {
     if (results.length >= 3) break;
-    tryAdd(extra);
+    await tryAdd(extra);
   }
   return results;
 }
 
-const isMain =
-  Boolean(process.argv[1]) && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   const store = openDb();
   const res = harvestExternalSessions(store);
   console.log(
