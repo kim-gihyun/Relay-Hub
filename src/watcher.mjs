@@ -1,36 +1,60 @@
+import { Worker } from 'node:worker_threads';
 import { harvestExternalSessions } from './harvester.mjs';
 
-export function createSessionWatcher(store, intervalSec = 30) {
+const EMPTY = { claudeCode: 0, claudeCowork: 0, codex: 0, antigravity: 0, geminiCli: 0, webBridge: 0, total: 0 };
+
+/** Imports the chats of other apps now and then. `threaded` needs the default database. */
+export function createSessionWatcher(store, intervalSec = 30, { threaded = false } = {}) {
   let timer = null;
   let lastScanAt = null;
-  let lastSummary = {
-    claudeCode: 0,
-    claudeCowork: 0,
-    codex: 0,
-    antigravity: 0,
-    geminiCli: 0,
-    webBridge: 0,
-    total: 0,
-  };
+  let lastSummary = { ...EMPTY };
   let active = false;
+  let worker = null;
+  let scanning = null;
+
+  function record(res) {
+    lastScanAt = new Date().toISOString();
+    lastSummary = Object.fromEntries(Object.keys(EMPTY).map((key) => [key, res[key] || 0]));
+  }
+
+  function scanInWorker() {
+    return new Promise((resolve, reject) => {
+      if (!worker) {
+        worker = new Worker(new URL('./harvest-worker.mjs', import.meta.url));
+        worker.unref();
+      }
+      const w = worker;
+      const done = (fn, value) => {
+        w.off('message', onMessage);
+        w.off('error', onError);
+        w.off('exit', onExit);
+        fn(value);
+      };
+      const onMessage = (msg) => (msg.error ? done(reject, new Error(msg.error)) : done(resolve, msg.counts));
+      const onError = (err) => {
+        worker = null; // a fresh one is started for the next scan
+        done(reject, err);
+      };
+      const onExit = () => onError(new Error('The scan was stopped.'));
+      w.on('message', onMessage);
+      w.on('error', onError);
+      w.on('exit', onExit);
+      w.postMessage('scan');
+    });
+  }
 
   function runScan() {
-    try {
-      const res = harvestExternalSessions(store);
-      lastScanAt = new Date().toISOString();
-      lastSummary = {
-        claudeCode: res.claudeCode || 0,
-        claudeCowork: res.claudeCowork || 0,
-        codex: res.codex || 0,
-        antigravity: res.antigravity || 0,
-        geminiCli: res.geminiCli || 0,
-        webBridge: res.webBridge || 0,
-        total: res.total || 0,
-      };
-      return res;
-    } catch {
-      return { ...lastSummary, sessions: store.listExternalSessions(40) };
-    }
+    scanning ??= (async () => {
+      try {
+        record(threaded ? await scanInWorker() : harvestExternalSessions(store));
+      } catch {
+        // keep the last result; the next scan tries again
+      } finally {
+        scanning = null;
+      }
+      return { ...lastSummary, sessions: store.listExternalSessions(80) };
+    })();
+    return scanning;
   }
 
   return {
@@ -38,20 +62,17 @@ export function createSessionWatcher(store, intervalSec = 30) {
       if (active) return;
       active = true;
       runScan();
-      const ms = Math.max(10, Number(intervalSec) || 30) * 1000;
-      timer = setInterval(runScan, ms);
+      timer = setInterval(runScan, Math.max(10, Number(intervalSec) || 30) * 1000);
       timer.unref?.();
     },
     stop() {
       active = false;
-      if (timer) {
-        clearInterval(timer);
-        timer = null;
-      }
+      clearInterval(timer);
+      timer = null;
+      worker?.terminate();
+      worker = null;
     },
-    triggerNow() {
-      return runScan();
-    },
+    triggerNow: runScan,
     getStatus() {
       return { active, intervalSec, lastScanAt, ...lastSummary };
     },

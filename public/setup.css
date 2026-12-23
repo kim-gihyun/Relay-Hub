@@ -1,0 +1,579 @@
+/* Setup wizard, the Connect hub's agent cards and the confirm dialog. Loaded after styles.css. */
+
+.dialog-lede {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.footer-spacer {
+  flex: 1;
+}
+
+/* --- Agent card (shared by the wizard and the Connect hub) --- */
+.agent-card {
+  gap: 9px;
+  transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease);
+}
+
+.agent-card.tone-ok {
+  border-color: var(--codex-border);
+}
+
+.agent-card.tone-bad {
+  border-color: var(--danger-border);
+}
+
+.agent-card.is-current {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 1px var(--ink);
+}
+
+.agent-card-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.agent-card-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  text-align: right;
+}
+
+.agent-card-badge.tone-ok {
+  background: var(--codex-tint);
+  border-color: var(--codex-border);
+  color: var(--codex-ink);
+}
+
+.agent-card-badge.tone-warn {
+  background: var(--warn-tint);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.agent-card-badge.tone-bad {
+  background: var(--danger-tint);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.agent-card-badge.tone-busy {
+  background: var(--gemini-tint);
+  border-color: var(--gemini-border);
+  color: var(--gemini-ink);
+}
+
+.agent-card-spinner {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  animation: setup-spin 800ms linear infinite;
+}
+
+@keyframes setup-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.agent-card-line,
+.agent-card-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.agent-card-problem {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--danger-tint);
+  border: 1px solid var(--danger-border);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.agent-card-problem strong {
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.agent-card-problem details {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.agent-card-problem summary {
+  cursor: pointer;
+  width: fit-content;
+  padding: 2px 0;
+}
+
+.agent-card-problem pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-size: 11px;
+  color: var(--ink);
+}
+
+.agent-card-wait {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--gemini-tint);
+  border: 1px solid var(--gemini-border);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.agent-card-wait p {
+  margin: 0;
+}
+
+/* Text on the tinted waiting box needs the stronger secondary colour to stay readable. */
+.agent-card-wait .agent-card-fine {
+  color: var(--ink-2);
+}
+
+/* "Paste the code" fallback: a label that is always visible, above its field. */
+.agent-card-code {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-card-code label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.agent-card-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.agent-card-key {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.agent-card-key label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.agent-card-fine {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.agent-card-link {
+  padding: 4px 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.agent-card .connect-key-input {
+  min-height: 30px;
+}
+
+/* --- First-run wizard --- */
+.setup-dialog {
+  width: min(680px, 94vw);
+}
+
+/* Header and footer stay put; only the step content scrolls. */
+.setup-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.setup-dialog .dialog-inner {
+  flex: 1;
+  min-height: 0;
+}
+
+.setup-head {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.setup-head h2 {
+  margin: 2px 0 0;
+  font-family: var(--font-serif);
+  font-size: 1.5rem;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+/* The heading is focused by script on each step so a screen reader reads the new step.
+   It is not a control and cannot be reached with Tab, so it shows no focus ring. */
+.setup-head h2:focus,
+.setup-head h2:focus-visible {
+  outline: none;
+}
+
+.setup-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.setup-steps li {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 11px 3px 4px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--surface-muted);
+}
+
+.setup-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.setup-steps li.active {
+  border-color: var(--ink);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.setup-steps li.active .setup-step-num {
+  background: var(--btn-primary-bg);
+  border-color: transparent;
+  color: var(--btn-primary-ink);
+}
+
+.setup-steps li.done .setup-step-num {
+  background: var(--codex-tint);
+  border-color: var(--codex-border);
+  color: var(--codex-ink);
+}
+
+.setup-body {
+  flex: 1;
+  min-height: 150px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  /* room for focus rings, which the scroll container would otherwise clip */
+  padding: 3px;
+  margin: -3px;
+}
+
+.setup-footer {
+  align-items: center;
+  flex-wrap: wrap;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.setup-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.setup-choices legend {
+  margin-bottom: 9px;
+  padding: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.setup-choice {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-muted);
+  cursor: pointer;
+  transition: background 150ms var(--ease), border-color 150ms var(--ease);
+}
+
+.setup-choice:hover {
+  background: var(--surface-hover);
+}
+
+.setup-choice:has(input:checked) {
+  background: var(--surface);
+  border-color: var(--ink);
+  box-shadow: 0 0 0 1px var(--ink);
+}
+
+.setup-choice:has(input:focus-visible) {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.setup-choice input {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--ink);
+}
+
+.setup-choice input:focus-visible {
+  outline: none; /* the whole row shows the ring */
+}
+
+.setup-choice-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.setup-choice-text strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.setup-choice-text .mono {
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.setup-choice-state {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  text-align: right;
+}
+
+.setup-choice.compact {
+  padding: 8px 12px;
+}
+
+.setup-fine {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.setup-progress {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.setup-summary {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.setup-summary-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-muted);
+  font-size: 13px;
+}
+
+.setup-summary-row strong {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.setup-mcp {
+  margin-top: 2px;
+}
+
+.setup-tips {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.setup-tips strong {
+  color: var(--ink);
+}
+
+.setup-tips ol {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+/* --- Connect hub extras --- */
+.connect-box-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mcp-app-pill > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-app-state {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mcp-app-pill.linked .mcp-app-state {
+  color: var(--codex-ink);
+}
+
+/* --- Confirm dialog --- */
+.confirm-dialog {
+  width: min(440px, 92vw);
+}
+
+.confirm-dialog h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 1.3rem;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.confirm-dialog .dialog-footer {
+  margin-top: 4px;
+}
+
+.confirm-dialog .btn-danger {
+  padding: 6px 12px;
+}
+
+@media (max-width: 520px) {
+  .setup-choice {
+    flex-wrap: wrap;
+  }
+  .setup-choice-state {
+    flex-basis: 100%;
+    padding-left: 28px;
+    text-align: left;
+  }
+}
+
+@media (forced-colors: active) {
+  .setup-steps li.active,
+  .setup-choice:has(input:checked),
+  .agent-card.is-current {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .agent-card-badge {
+    border: 1px solid CanvasText;
+  }
+}
+
+/* What each CLI update did */
+.cli-update-results {
+  display: grid;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.cli-update-results ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.cli-update-results li[data-status='failed'],
+.cli-update-results li[data-status='busy'] {
+  color: var(--danger);
+}

@@ -1,111 +1,128 @@
+// Compare gives every agent its own copy of the project (a git worktree), so their edits do not
+// mix. What an agent changed is saved as a patch before its copy is deleted. If that cannot be
+// done, the copy stays: it is the only place the work exists.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync, execSync } from 'node:child_process';
+import { SAFE_DIFF, git } from './git.mjs';
+import { killProcessTree, spawnGroup } from './process-tree.mjs';
+import { insideGitRepo } from './workspace.mjs';
 
-function git(cwd, args, input = undefined) {
-  return execFileSync('git', args, {
-    cwd,
-    input,
-    encoding: 'utf8',
-    stdio: ['pipe', 'pipe', 'pipe'],
-    timeout: 8000,
-  });
-}
+// The patch is stored with the reply and sent to the window, so it cannot be endless.
+const MAX_PATCH_CHARS = 2_000_000;
+const startCommits = new Map(); // worktree folder -> the commit it was created from
 
-export function canUseWorktrees(workspacePath) {
-  if (!workspacePath || !fs.existsSync(workspacePath)) return false;
+export async function canUseWorktrees(workspacePath) {
+  if (!workspacePath || !fs.existsSync(workspacePath) || !insideGitRepo(workspacePath)) return false;
   try {
-    git(workspacePath, ['rev-parse', '--verify', 'HEAD']);
+    await git(workspacePath, ['rev-parse', '--verify', 'HEAD']);
     return true;
   } catch {
     return false;
   }
 }
 
-export function createAgentWorktree(workspacePath, agentId) {
-  if (!canUseWorktrees(workspacePath)) return null;
-  const baseDir = path.join(workspacePath, '.relay', 'worktrees');
-  fs.mkdirSync(baseDir, { recursive: true });
-  const wtDir = path.join(baseDir, `${agentId}-${Date.now()}`);
+export async function createAgentWorktree(workspacePath, agentId) {
+  if (!(await canUseWorktrees(workspacePath))) return null;
+  // The same agent can fill two places, and both start in the same millisecond.
+  const name = `${agentId}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+  const wtDir = path.join(workspacePath, '.relay', 'worktrees', name);
   try {
-    git(workspacePath, ['worktree', 'add', '--detach', wtDir, 'HEAD']);
+    fs.mkdirSync(path.dirname(wtDir), { recursive: true });
+    const commit = (await git(workspacePath, ['rev-parse', 'HEAD'])).trim();
+    await git(workspacePath, ['worktree', 'add', '--detach', wtDir, commit], { timeout: 30000 });
+    startCommits.set(wtDir, commit);
     return wtDir;
   } catch {
     return null;
   }
 }
 
-export function captureWorktreeChanges(worktreePath) {
-  if (!worktreePath || !fs.existsSync(worktreePath)) {
-    return { hasChanges: false, stat: '', patch: '' };
-  }
+/**
+ * Everything the agent changed since its copy was made: edits, new files, staged and committed
+ * work. `failed` means there may be changes that could not be saved: keep the folder.
+ */
+export async function captureWorktreeChanges(worktreePath) {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return { hasChanges: false, stat: '', patch: '' };
+  const base = startCommits.get(worktreePath) || 'HEAD';
+  let stat = '';
   try {
-    const status = git(worktreePath, ['status', '--short']).trim();
-    const diff = git(worktreePath, ['diff']).trim();
-    const stat = git(worktreePath, ['diff', '--stat']).trim();
-    return {
-      hasChanges: Boolean(status || diff),
-      status,
-      stat,
-      patch: diff.slice(0, 60000),
-    };
+    await git(worktreePath, ['add', '-A'], { timeout: 30000 });
+    stat = (await git(worktreePath, ['diff', '--cached', '--stat', ...SAFE_DIFF, base], { timeout: 30000 })).trim();
+    const patch = await git(worktreePath, ['diff', '--cached', '--binary', '--no-color', ...SAFE_DIFF, base], { timeout: 30000 });
+    if (patch.length > MAX_PATCH_CHARS) return { hasChanges: true, failed: true, stat, patch: '' };
+    return { hasChanges: Boolean(patch), stat, patch };
   } catch {
-    return { hasChanges: false, stat: '', patch: '' };
+    return { hasChanges: true, failed: true, stat, patch: '' };
   }
 }
 
-export function removeAgentWorktree(workspacePath, worktreePath) {
+export async function removeAgentWorktree(workspacePath, worktreePath) {
   if (!workspacePath || !worktreePath) return;
+  startCommits.delete(worktreePath);
   try {
-    git(workspacePath, ['worktree', 'remove', '--force', worktreePath]);
+    await git(workspacePath, ['worktree', 'remove', '--force', worktreePath], { timeout: 30000 });
   } catch {
-    try {
-      fs.rmSync(worktreePath, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
+    await fs.promises.rm(worktreePath, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-export function applyPatchToWorkspace(workspacePath, patchText) {
+export async function applyPatchToWorkspace(workspacePath, patchText) {
   if (!workspacePath || !fs.existsSync(workspacePath)) {
     throw new Error('Workspace path does not exist.');
   }
   if (!patchText || !patchText.trim()) {
     throw new Error('Patch is empty.');
   }
-  git(workspacePath, ['apply', '--whitespace=nowarn', '-'], `${patchText.trimEnd()}\n`);
+  const input = patchText.endsWith('\n') ? patchText : `${patchText}\n`;
+  await git(workspacePath, ['apply', '--whitespace=nowarn', '-'], { input, timeout: 30000 });
   return { applied: true };
 }
 
-export function verifyWorktree(worktreePath, command, timeoutMs = 45000) {
+const lastLines = (text, count) => text.trim().split(/\r?\n/).slice(-count).join('\n').slice(0, 320);
+
+/** Runs the user's own check command (Settings) in an agent's copy. Never throws. */
+export function verifyWorktree(worktreePath, command, { timeoutMs = 45000, signal = null } = {}) {
   const cmd = String(command || '').trim();
-  if (!cmd || !worktreePath || !fs.existsSync(worktreePath)) return null;
+  if (!cmd || !worktreePath || !fs.existsSync(worktreePath)) return Promise.resolve(null);
   const startedAt = Date.now();
-  try {
-    const out = execSync(cmd, {
-      cwd: worktreePath,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: timeoutMs,
-    });
-    const tail = String(out || '').trim().split(/\r?\n/).slice(-4).join('\n');
-    return {
-      ok: true,
-      exitCode: 0,
-      command: cmd,
-      durationMs: Date.now() - startedAt,
-      summary: tail.slice(0, 320),
+  return new Promise((resolve) => {
+    const child = spawnGroup(cmd, [], { cwd: worktreePath, shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let stopped = '';
+    let settled = false;
+    const finish = (code, failure = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      const ok = code === 0 && !stopped;
+      resolve({
+        ok,
+        exitCode: ok ? 0 : code || 1,
+        command: cmd,
+        durationMs: Date.now() - startedAt,
+        summary: ok ? lastLines(stdout, 4) : stopped || lastLines(`${stdout}\n${stderr}`, 5) || failure || 'Verification failed',
+      });
     };
-  } catch (err) {
-    const combined = `${err.stdout || ''}\n${err.stderr || ''}`.trim();
-    const tail = combined.split(/\r?\n/).slice(-5).join('\n');
-    return {
-      ok: false,
-      exitCode: typeof err.status === 'number' ? err.status : 1,
-      command: cmd,
-      durationMs: Date.now() - startedAt,
-      summary: (tail || err.message || 'Verification failed').slice(0, 320),
+    // The folder is deleted right after this, which Windows refuses while the command still runs
+    // in it: so stop it first, and answer once it is gone.
+    const stop = (why) => {
+      stopped = why;
+      killProcessTree(child);
+      setTimeout(() => finish(1), 3000).unref?.();
     };
-  }
+    const onAbort = () => stop('Stopped.');
+    const timer = setTimeout(() => stop(`Stopped after ${Math.round(timeoutMs / 1000)} s.`), timeoutMs);
+    child.stdout.setEncoding('utf8').on('data', (s) => (stdout = (stdout + s).slice(-8000)));
+    child.stderr.setEncoding('utf8').on('data', (s) => (stderr = (stderr + s).slice(-8000)));
+    child.on('error', (err) => finish(1, err.message));
+    child.on('exit', (code) => setTimeout(() => finish(code), 300));
+    child.on('close', (code) => finish(code));
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

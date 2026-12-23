@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import readline from 'node:readline';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { openDb } from './db.mjs';
 import { compileHandoffPacket, exportWorkspaceContextFiles, formatHandoffPrompt } from './handoff.mjs';
 import { loadConfig } from './config.mjs';
+import { scrubObject, scrubSecrets } from './scrubber.mjs';
+import { getAppVersion } from './updater.mjs';
+import { isMainModule } from './platform.mjs';
 import {
   extractExternalSessionContext,
   readNativeAgentMemories,
@@ -13,8 +14,23 @@ import {
 
 const SERVER_INFO = {
   name: 'relay-hub',
-  version: '0.1.0',
+  version: getAppVersion(),
 };
+
+const MEMORY_CATEGORIES = ['decision', 'fact', 'preference', 'task', 'constraint', 'rejected'];
+const TURN_ROLES = ['user', 'assistant', 'system'];
+
+const clampInt = (value, fallback, min, max) => {
+  const n = Number.parseInt(value, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+};
+const str = (value, max) => String(value ?? '').slice(0, max);
+const strList = (value, maxItems, maxLen) =>
+  (Array.isArray(value) ? value : [])
+    .filter((v) => typeof v === 'string' && v.trim())
+    .slice(0, maxItems)
+    .map((v) => v.trim().slice(0, maxLen));
 
 const TOOLS = [
   {
@@ -141,7 +157,7 @@ const TOOLS = [
         query: { type: 'string', description: 'Optional keyword search query.' },
         category: {
           type: 'string',
-          enum: ['decision', 'fact', 'preference', 'task', 'constraint'],
+          enum: ['decision', 'fact', 'preference', 'task', 'constraint', 'rejected'],
           description: 'Optional category filter.',
         },
       },
@@ -159,11 +175,10 @@ const TOOLS = [
         mission_id: { type: 'string', description: 'Mission ID for mission-scoped memory.' },
         category: {
           type: 'string',
-          enum: ['decision', 'fact', 'preference', 'task', 'constraint'],
+          enum: ['decision', 'fact', 'preference', 'task', 'constraint', 'rejected'],
           description: 'Memory category (default: fact).',
         },
         source_agent: { type: 'string', description: 'Agent writing this memory (default: external).' },
-        pinned: { type: 'boolean', description: 'Pin to always include in Handoff Packets.' },
       },
       required: ['content'],
     },
@@ -206,7 +221,12 @@ function resolveMission(store, missionId) {
 }
 
 export function handleMcpRequest(store, req) {
-  const { id, method, params = {} } = req;
+  // Anything that is not a JSON-RPC request object is answered with an error, never a crash.
+  if (!req || typeof req !== 'object' || Array.isArray(req)) {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+  }
+  const { id = null, method } = req;
+  const params = req.params && typeof req.params === 'object' ? req.params : {};
 
   if (method === 'initialize') {
     return {
@@ -322,7 +342,7 @@ export function handleMcpRequest(store, req) {
 
   if (method === 'tools/call') {
     const toolName = params.name;
-    const args = params.arguments || {};
+    const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
     try {
       const output = executeTool(store, toolName, args);
       return {
@@ -353,22 +373,26 @@ export function handleMcpRequest(store, req) {
 
 function executeTool(store, name, args) {
   const cfg = loadConfig();
+  // Everything handed back to an agent goes through the same secret redaction as handoffs.
+  const out = (data) =>
+    JSON.stringify(cfg.redactSecrets !== false ? scrubObject(data).value : data, null, 2);
+  const clean = (text) => (cfg.redactSecrets !== false ? scrubSecrets(String(text ?? '')).text : String(text ?? ''));
 
   switch (name) {
     case 'list_missions': {
       const missions = store.listMissions();
-      return JSON.stringify(missions, null, 2);
+      return out(missions);
     }
 
     case 'create_mission': {
       if (!args.title) throw new Error('title is required');
       const mission = store.createMission({
-        title: args.title,
-        objective: args.objective || '',
-        workspacePath: args.workspace_path || '',
-        activeAgent: args.active_agent || 'claude',
+        title: str(args.title, 160),
+        objective: str(args.objective, 2000),
+        workspacePath: str(args.workspace_path, 1024),
+        activeAgent: str(args.active_agent || 'claude', 40),
       });
-      return JSON.stringify(mission, null, 2);
+      return out(mission);
     }
 
     case 'get_handoff': {
@@ -387,37 +411,43 @@ function executeTool(store, name, args) {
     }
 
     case 'save_handoff': {
+      if (!args.summary || !args.from_agent) throw new Error('from_agent and summary are required');
+      args = {
+        ...args,
+        from_agent: str(args.from_agent, 40),
+        to_agent: str(args.to_agent || 'any', 40),
+        summary: clean(str(args.summary, 6000)),
+        completed_steps: strList(args.completed_steps, 20, 400).map(clean),
+      };
       let mission = resolveMission(store, args.mission_id);
       if (!mission) {
         mission = store.createMission({
           title: 'Shared Agent Mission',
-          objective: args.summary,
+          objective: args.summary.slice(0, 600),
           activeAgent: args.from_agent,
         });
       }
-      if (Array.isArray(args.decisions)) {
-        for (const d of args.decisions) {
-          store.addMemory({
-            scope: 'mission',
-            missionId: mission.id,
-            category: 'decision',
-            content: d,
-            sourceAgent: args.from_agent,
-            pinned: true,
-          });
-        }
+      // Notes written by an agent are stored as context for the next agent. Only the user
+      // can pin a memory (pinning makes it permanent, high-priority context).
+      for (const d of strList(args.decisions, 12, 400)) {
+        store.addMemory({
+          scope: 'mission',
+          missionId: mission.id,
+          category: 'decision',
+          content: clean(d),
+          sourceAgent: args.from_agent,
+          pinned: false,
+        });
       }
-      if (Array.isArray(args.next_steps)) {
-        for (const t of args.next_steps) {
-          store.addMemory({
-            scope: 'mission',
-            missionId: mission.id,
-            category: 'task',
-            content: t,
-            sourceAgent: args.from_agent,
-            pinned: false,
-          });
-        }
+      for (const t of strList(args.next_steps, 12, 400)) {
+        store.addMemory({
+          scope: 'mission',
+          missionId: mission.id,
+          category: 'task',
+          content: clean(t),
+          sourceAgent: args.from_agent,
+          pinned: false,
+        });
       }
       const compiled = compileHandoffPacket(store, mission, {
         fromAgent: args.from_agent,
@@ -425,7 +455,7 @@ function executeTool(store, name, args) {
         redactSecrets: cfg.redactSecrets,
       });
       compiled.packet.summary = args.summary;
-      if (Array.isArray(args.completed_steps)) {
+      if (args.completed_steps.length) {
         compiled.packet.completed_steps = args.completed_steps;
       }
       const saved = store.saveHandoff({
@@ -450,68 +480,72 @@ function executeTool(store, name, args) {
     }
 
     case 'log_turn': {
+      if (!args.agent || !args.content) throw new Error('agent and content are required');
+      const agentName = str(args.agent, 40);
       let mission = resolveMission(store, args.mission_id);
       if (!mission) {
         mission = store.createMission({
-          title: `External Session (${args.agent})`,
-          activeAgent: args.agent,
+          title: `External Session (${agentName})`,
+          activeAgent: agentName,
         });
       }
       const turn = store.addTurn({
         missionId: mission.id,
-        role: args.role || 'assistant',
-        agent: args.agent,
+        role: TURN_ROLES.includes(args.role) ? args.role : 'assistant',
+        agent: agentName,
         mode: 'mcp',
-        model: args.model || '',
-        content: args.content,
+        model: str(args.model, 80),
+        content: clean(str(args.content, 200000)),
       });
       return JSON.stringify({ status: 'logged', turn_id: turn.id, mission_id: mission.id }, null, 2);
     }
 
     case 'search_chats': {
-      const results = store.searchTurns(args.query, {
+      const results = store.searchTurns(str(args.query, 400), {
         missionId: args.mission_id || null,
         agent: args.agent || null,
-        limit: args.limit || 10,
+        limit: clampInt(args.limit, 10, 1, 50),
       });
-      return JSON.stringify(results, null, 2);
+      return out(results);
     }
 
     case 'get_turn': {
       const turn = store.getTurn(args.turn_id);
-      if (!turn) throw new Error(`Turn not found: ${args.turn_id}`);
-      return JSON.stringify(turn, null, 2);
+      if (!turn) throw new Error(`Turn not found: ${str(args.turn_id, 80)}`);
+      return out(turn);
     }
 
     case 'read_memory': {
       if (args.query) {
-        const matches = store.searchMemories(args.query, { missionId: args.mission_id || null });
-        return JSON.stringify(matches, null, 2);
+        const matches = store.searchMemories(str(args.query, 400), { missionId: args.mission_id || null });
+        return out(matches);
       }
       const rows = store.listMemories({
         missionId: args.mission_id || null,
         includeGlobal: true,
-        category: args.category || null,
+        category: MEMORY_CATEGORIES.includes(args.category) ? args.category : null,
       });
-      return JSON.stringify(rows, null, 2);
+      return out(rows);
     }
 
     case 'save_memory': {
       if (!args.content) throw new Error('content is required');
+      const scope = args.scope === 'global' || args.scope === 'mission' ? args.scope : args.mission_id ? 'mission' : 'global';
       const mem = store.addMemory({
-        scope: args.scope || (args.mission_id ? 'mission' : 'global'),
-        missionId: args.mission_id || null,
-        category: args.category || 'fact',
-        content: args.content,
-        sourceAgent: args.source_agent || 'external',
-        pinned: Boolean(args.pinned),
+        scope,
+        missionId: scope === 'mission' ? args.mission_id || null : null,
+        category: MEMORY_CATEGORIES.includes(args.category) ? args.category : 'fact',
+        content: clean(str(args.content, 2000)),
+        sourceAgent: str(args.source_agent || 'external', 40),
+        // Pinning is a user decision made in the Relay UI; an agent cannot pin its own notes.
+        pinned: false,
       });
-      return JSON.stringify(mem, null, 2);
+      return out(mem);
     }
 
     case 'search_external_chats': {
-      const hits = searchExternalSessions(store, args.query || '', {
-        platform: args.platform || null,
+      const hits = searchExternalSessions(store, str(args.query, 400), {
+        platform: args.platform ? str(args.platform, 40) : null,
         limit: 12,
       });
       const result = {
@@ -526,11 +560,11 @@ function executeTool(store, name, args) {
       if (args.include_transcript && hits[0]) {
         result.topTranscript = extractExternalSessionContext(hits[0], 12);
       }
-      return JSON.stringify(result, null, 2);
+      return out(result);
     }
 
     case 'read_agent_memories': {
-      return JSON.stringify({ memories: readNativeAgentMemories() }, null, 2);
+      return out({ memories: readNativeAgentMemories() });
     }
 
     default:
@@ -539,9 +573,7 @@ function executeTool(store, name, args) {
 }
 
 // Run stdio loop only when invoked directly
-const isMain =
-  Boolean(process.argv[1]) && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   const store = openDb();
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
@@ -558,8 +590,19 @@ if (isMain) {
       return;
     }
 
-    const res = handleMcpRequest(store, msg);
-    if (res && msg.id !== undefined) {
+    let res;
+    try {
+      res = handleMcpRequest(store, msg);
+    } catch (err) {
+      // One bad request must never take the server (and the agent's MCP connection) down.
+      res = {
+        jsonrpc: '2.0',
+        id: msg && typeof msg === 'object' ? (msg.id ?? null) : null,
+        error: { code: -32603, message: `Internal error: ${err.message}` },
+      };
+    }
+    const isNotification = msg && typeof msg === 'object' && !Array.isArray(msg) && msg.id === undefined;
+    if (res && !isNotification) {
       process.stdout.write(`${JSON.stringify(res)}\n`);
     }
   });

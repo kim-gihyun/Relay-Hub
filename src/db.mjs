@@ -23,15 +23,21 @@ function sanitizeFtsQuery(raw) {
   return tokens.map((t) => `"${t.replace(/"/g, '')}"*`).join(' OR ');
 }
 
+/** Whether this is the app's own database (and not one a test opened somewhere else). */
+export const isDefaultDb = (store) => Boolean(store) && store === sharedDb;
+
 export function openDb(customPath = DB_PATH) {
   if (!customPath || customPath === DB_PATH) {
     ensureDataDir();
     if (sharedDb) return sharedDb;
   }
   const db = new DatabaseSync(customPath);
+  // busy_timeout first: the MCP servers of several agents share this file, and switching
+  // journal mode itself needs the lock.
   db.exec(`
-    PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS missions (
@@ -79,6 +85,7 @@ export function openDb(customPath = DB_PATH) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, mission_id, pinned);
+    CREATE INDEX IF NOT EXISTS idx_memories_mission ON memories(mission_id);
 
     CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
       memory_id UNINDEXED,
@@ -121,7 +128,32 @@ export function openDb(customPath = DB_PATH) {
   return store;
 }
 
+const MISSION_STATUSES = new Set(['active', 'archived', 'done', 'paused']);
+const text = (value, max) => String(value ?? '').slice(0, max);
+
 function createStoreApi(db) {
+  // Multi-statement writes (row + its search index) succeed or fail together.
+  let txDepth = 0;
+  const tx = (fn) => {
+    if (txDepth > 0) return fn();
+    db.exec('BEGIN IMMEDIATE');
+    txDepth += 1;
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // nothing to roll back
+      }
+      throw err;
+    } finally {
+      txDepth -= 1;
+    }
+  };
+
   return {
     raw: db,
     close() {
@@ -136,7 +168,15 @@ function createStoreApi(db) {
       db.prepare(
         `INSERT INTO missions (id, title, objective, workspace_path, active_agent, status, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`
-      ).run(id, title || 'Untitled Mission', objective, workspacePath, activeAgent, ts, ts);
+      ).run(
+        id,
+        text(title, 200).trim() || 'Untitled Mission',
+        text(objective, 4000),
+        text(workspacePath, 1024),
+        text(activeAgent, 40) || 'claude',
+        ts,
+        ts
+      );
       return this.getMission(id);
     },
 
@@ -159,12 +199,16 @@ function createStoreApi(db) {
     updateMission(id, patch) {
       const existing = this.getMission(id);
       if (!existing) return null;
+      patch = patch && typeof patch === 'object' ? patch : {};
+      const pick = (value, fallback, max) =>
+        value === undefined || value === null ? fallback : text(value, max);
+      const nextStatus = pick(patch.status, existing.status, 20);
       const next = {
-        title: patch.title ?? existing.title,
-        objective: patch.objective ?? existing.objective,
-        workspace_path: patch.workspacePath ?? patch.workspace_path ?? existing.workspace_path,
-        active_agent: patch.activeAgent ?? patch.active_agent ?? existing.active_agent,
-        status: patch.status ?? existing.status,
+        title: pick(patch.title, existing.title, 200).trim() || existing.title,
+        objective: pick(patch.objective, existing.objective, 4000),
+        workspace_path: pick(patch.workspacePath ?? patch.workspace_path, existing.workspace_path, 1024),
+        active_agent: pick(patch.activeAgent ?? patch.active_agent, existing.active_agent, 40),
+        status: MISSION_STATUSES.has(nextStatus) ? nextStatus : existing.status,
         updated_at: nowIso(),
       };
       db.prepare(
@@ -183,18 +227,24 @@ function createStoreApi(db) {
     },
 
     deleteMission(id) {
-      db.prepare(`DELETE FROM turns_fts WHERE mission_id = ?`).run(id);
-      const memIds = db.prepare(`SELECT id FROM memories WHERE mission_id = ?`).all(id);
-      for (const m of memIds) {
-        db.prepare(`DELETE FROM memories_fts WHERE memory_id = ?`).run(m.id);
-      }
-      const res = db.prepare(`DELETE FROM missions WHERE id = ?`).run(id);
-      return res.changes > 0;
+      return tx(() => {
+        db.prepare(`DELETE FROM turns_fts WHERE mission_id = ?`).run(id);
+        const memIds = db.prepare(`SELECT id FROM memories WHERE mission_id = ?`).all(id);
+        for (const m of memIds) {
+          db.prepare(`DELETE FROM memories_fts WHERE memory_id = ?`).run(m.id);
+        }
+        const res = db.prepare(`DELETE FROM missions WHERE id = ?`).run(id);
+        return res.changes > 0;
+      });
     },
 
     forkMission(sourceMissionId, upToTurnId = null) {
       const src = this.getMission(sourceMissionId);
       if (!src) return null;
+      return tx(() => this._forkMission(src, sourceMissionId, upToTurnId));
+    },
+
+    _forkMission(src, sourceMissionId, upToTurnId) {
       const forked = this.createMission({
         title: `${src.title} (Branch)`,
         objective: src.objective,
@@ -214,7 +264,11 @@ function createStoreApi(db) {
         });
       }
 
-      const turns = this.listTurns(sourceMissionId, 500);
+      // Copy the whole history up to the branch point (not just the first few hundred turns).
+      const turns = db
+        .prepare(`SELECT * FROM turns WHERE mission_id = ? ORDER BY created_at ASC, rowid ASC`)
+        .all(sourceMissionId)
+        .map((r) => ({ ...r, metadata: safeJsonParse(r.metadata_json, {}) }));
       for (const t of turns) {
         this.addTurn({
           missionId: forked.id,
@@ -236,21 +290,26 @@ function createStoreApi(db) {
       const id = makeId('trn');
       const ts = nowIso();
       const metaJson = JSON.stringify(metadata || {});
-      db.prepare(
-        `INSERT INTO turns (id, mission_id, role, agent, mode, model, content, metadata_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(id, missionId, role, agent, mode, model, content, metaJson, ts);
+      content = String(content ?? '');
+      agent = text(agent, 60) || 'unknown';
+      model = text(model, 120);
+      tx(() => {
+        db.prepare(
+          `INSERT INTO turns (id, mission_id, role, agent, mode, model, content, metadata_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(id, missionId, role, agent, mode, model, content, metaJson, ts);
 
-      db.prepare(
-        `INSERT INTO turns_fts (turn_id, mission_id, agent, content) VALUES (?, ?, ?, ?)`
-      ).run(id, missionId, agent, content);
+        db.prepare(
+          `INSERT INTO turns_fts (turn_id, mission_id, agent, content) VALUES (?, ?, ?, ?)`
+        ).run(id, missionId, agent, content);
 
-      db.prepare(`UPDATE missions SET updated_at = ?, active_agent = CASE WHEN ? IN ('claude','codex','gemini') THEN ? ELSE active_agent END WHERE id = ?`).run(
-        ts,
-        agent,
-        agent,
-        missionId
-      );
+        db.prepare(`UPDATE missions SET updated_at = ?, active_agent = CASE WHEN ? IN ('claude','codex','gemini') THEN ? ELSE active_agent END WHERE id = ?`).run(
+          ts,
+          agent,
+          agent,
+          missionId
+        );
+      });
 
       return this.getTurn(id);
     },
@@ -261,27 +320,47 @@ function createStoreApi(db) {
       return { ...row, metadata: safeJsonParse(row.metadata_json, {}) };
     },
 
-    listTurns(missionId, limit = 200) {
+    // Returns the most recent `limit` turns in chronological order (a long thread must show
+    // its newest messages, not its first ones).
+    listTurns(missionId, limit = 400) {
       const rows = db
-        .prepare(`SELECT * FROM turns WHERE mission_id = ? ORDER BY created_at ASC LIMIT ?`)
+        .prepare(
+          `SELECT * FROM (
+             SELECT *, rowid AS _rid FROM turns WHERE mission_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+           ) ORDER BY created_at ASC, _rid ASC`
+        )
         .all(missionId, limit);
-      return rows.map((r) => ({ ...r, metadata: safeJsonParse(r.metadata_json, {}) }));
+      return rows.map(({ _rid, metadata_json, ...r }) => ({ ...r, metadata: safeJsonParse(metadata_json, {}) }));
     },
 
     getRecentTurns(missionId, limit = 12) {
       const rows = db
         .prepare(
           `SELECT * FROM (
-             SELECT * FROM turns WHERE mission_id = ? ORDER BY created_at DESC LIMIT ?
-           ) ORDER BY created_at ASC`
+             SELECT *, rowid AS _rid FROM turns WHERE mission_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+           ) ORDER BY created_at ASC, _rid ASC`
         )
         .all(missionId, limit);
-      return rows.map((r) => ({ ...r, metadata: safeJsonParse(r.metadata_json, {}) }));
+      return rows.map(({ _rid, metadata_json, ...r }) => ({ ...r, metadata: safeJsonParse(metadata_json, {}) }));
     },
 
     searchTurns(query, { missionId = null, agent = null, limit = 15 } = {}) {
       const fts = sanitizeFtsQuery(query);
       if (!fts) return [];
+      if (!missionId && !agent) {
+        // Pick the best matches first; looking up and cutting out the text of every match is slow.
+        return db
+          .prepare(
+            `SELECT t.id, t.mission_id, m.title AS mission_title, t.role, t.agent, t.model, t.created_at,
+                    h.snippet, t.content
+             FROM (SELECT turn_id, snippet(turns_fts, 3, '[', ']', '...', 24) AS snippet, rank AS score
+                   FROM turns_fts WHERE turns_fts MATCH ? ORDER BY rank LIMIT ?) h
+             JOIN turns t ON t.id = h.turn_id
+             JOIN missions m ON m.id = t.mission_id
+             ORDER BY h.score`
+          )
+          .all(fts, limit);
+      }
       let sql = `
         SELECT t.id, t.mission_id, m.title AS mission_title, t.role, t.agent, t.model, t.created_at,
                snippet(turns_fts, 3, '[', ']', '...', 24) AS snippet,
@@ -317,6 +396,10 @@ function createStoreApi(db) {
       const ts = nowIso();
       const resolvedScope = missionId ? scope : 'global';
       const resolvedMissionId = resolvedScope === 'global' ? null : missionId;
+      content = text(content, 4000);
+      category = text(category, 40) || 'fact';
+      sourceAgent = text(sourceAgent, 60) || 'user';
+      tx(() => {
       db.prepare(
         `INSERT INTO memories (id, scope, mission_id, category, content, source_agent, pinned, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -335,6 +418,7 @@ function createStoreApi(db) {
       db.prepare(
         `INSERT INTO memories_fts (memory_id, category, content) VALUES (?, ?, ?)`
       ).run(id, category, content);
+      });
 
       return db.prepare(`SELECT * FROM memories WHERE id = ?`).get(id);
     },
@@ -364,26 +448,31 @@ function createStoreApi(db) {
     updateMemory(id, patch) {
       const existing = db.prepare(`SELECT * FROM memories WHERE id = ?`).get(id);
       if (!existing) return null;
-      const content = patch.content ?? existing.content;
-      const category = patch.category ?? existing.category;
+      patch = patch && typeof patch === 'object' ? patch : {};
+      const content = patch.content !== undefined && patch.content !== null ? text(patch.content, 4000) : existing.content;
+      const category = patch.category ? text(patch.category, 40) : existing.category;
       const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned;
       const ts = nowIso();
-      db.prepare(
-        `UPDATE memories SET content = ?, category = ?, pinned = ?, updated_at = ? WHERE id = ?`
-      ).run(content, category, pinned, ts, id);
-      db.prepare(`DELETE FROM memories_fts WHERE memory_id = ?`).run(id);
-      db.prepare(`INSERT INTO memories_fts (memory_id, category, content) VALUES (?, ?, ?)`).run(
-        id,
-        category,
-        content
-      );
+      tx(() => {
+        db.prepare(
+          `UPDATE memories SET content = ?, category = ?, pinned = ?, updated_at = ? WHERE id = ?`
+        ).run(content, category, pinned, ts, id);
+        db.prepare(`DELETE FROM memories_fts WHERE memory_id = ?`).run(id);
+        db.prepare(`INSERT INTO memories_fts (memory_id, category, content) VALUES (?, ?, ?)`).run(
+          id,
+          category,
+          content
+        );
+      });
       return db.prepare(`SELECT * FROM memories WHERE id = ?`).get(id);
     },
 
     deleteMemory(id) {
-      db.prepare(`DELETE FROM memories_fts WHERE memory_id = ?`).run(id);
-      const res = db.prepare(`DELETE FROM memories WHERE id = ?`).run(id);
-      return res.changes > 0;
+      return tx(() => {
+        db.prepare(`DELETE FROM memories_fts WHERE memory_id = ?`).run(id);
+        const res = db.prepare(`DELETE FROM memories WHERE id = ?`).run(id);
+        return res.changes > 0;
+      });
     },
 
     searchMemories(query, { missionId = null, limit = 15 } = {}) {
@@ -477,6 +566,12 @@ function createStoreApi(db) {
         ts
       );
       return this.getExternalSession(id);
+    },
+
+    deleteExternalSession(sourcePlatform, externalId) {
+      return db
+        .prepare(`DELETE FROM external_sessions WHERE source_platform = ? AND external_id = ?`)
+        .run(sourcePlatform, externalId).changes;
     },
 
     getExternalSession(id) {

@@ -7,3 +7,17 @@ node_modules/
 .env.*
 *.log
 .DS_Store
+
+# Relay local state and backups
+auth-token
+setup.json
+*.bak-relay*
+*.tmp
+
+# Editor and OS noise
+.vscode/
+.idea/
+*.swp
+*~
+Thumbs.db
+desktop.ini

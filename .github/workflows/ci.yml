@@ -1,0 +1,57 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      # No npm dependencies and no lockfile, so there is nothing to install.
+      - name: Run tests
+        run: npm test
+      - name: Build Windows executables (compile check)
+        run: node scripts/build-exe.mjs
+
+  mac:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15-intel] # Apple silicon and Intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run tests
+        run: npm test
+      - name: Build the Mac app
+        run: node scripts/build-mac.mjs
+      # Opens the app from the finished disk image, on a computer with a screen.
+      - name: Check the Mac app
+        run: node scripts/smoke-mac.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: RelayHub-Mac-${{ matrix.os }}
+          path: |
+            dist/RelayHub-Mac.dmg
+            dist/smoke/
+          retention-days: 14

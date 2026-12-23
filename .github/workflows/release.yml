@@ -1,0 +1,193 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run tests
+        run: npm test
+      - name: Build the Mac app
+        run: node scripts/build-mac.mjs
+      - name: Check the Mac app
+        run: node scripts/smoke-mac.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: dist/RelayHub-Mac.dmg
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: mac
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      # For the build provenance attestation.
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check that the tag matches package.json
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:TAG -ne "v$version") {
+            throw "Tag $env:TAG does not match package.json version v$version."
+          }
+
+      - name: Run tests
+        run: npm test
+
+      # Optional code signing. scripts/build-exe.mjs signs RelayHub.exe before it is embedded in
+      # the setup, then signs the setup, when RELAY_SIGN_CERT_SHA1 names a certificate in the
+      # current user's store. To turn it on, add two repository secrets:
+      #   RELAY_SIGN_PFX_BASE64    the code-signing certificate (.pfx file), base64-encoded
+      #   RELAY_SIGN_PFX_PASSWORD  its password
+      # Without them this step changes nothing and the release is unsigned.
+      - name: Import the code-signing certificate (optional)
+        id: signing
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.RELAY_SIGN_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.RELAY_SIGN_PFX_PASSWORD }}
+        run: |
+          if (-not $env:PFX_BASE64) {
+            Write-Host 'No code-signing certificate is configured. This release will be unsigned.'
+            'enabled=false' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $bytes = [Convert]::FromBase64String($env:PFX_BASE64)
+          $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]'PersistKeySet, UserKeySet'
+          $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes, [string]$env:PFX_PASSWORD, $flags)
+          $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
+          $store.Open('ReadWrite')
+          $store.Add($cert)
+          $store.Close()
+          "RELAY_SIGN_CERT_SHA1=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          'enabled=true' >> $env:GITHUB_OUTPUT
+
+      # Signs both programs when RELAY_SIGN_CERT_SHA1 is set, then writes dist/SHA256SUMS.txt.
+      - name: Build
+        run: node scripts/build-exe.mjs
+
+      # A configured certificate must produce validly signed files. Never ship a release that
+      # was meant to be signed but is not.
+      - name: Check the signatures
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          foreach ($name in 'RelayHub-Setup.exe', 'RelayHub.exe') {
+            $sig = Get-AuthenticodeSignature (Join-Path 'dist' $name)
+            if ($sig.Status -ne 'Valid') {
+              throw "$name is not validly signed: $($sig.Status). $($sig.StatusMessage)"
+            }
+            Write-Host "$name is signed by $($sig.SignerCertificate.Subject)"
+          }
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac
+          path: dist
+
+      - name: Write SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $sums = Join-Path $PWD 'dist/SHA256SUMS.txt'
+          if (-not (Test-Path $sums)) {
+            $lines = foreach ($name in 'RelayHub-Setup.exe', 'RelayHub.exe') {
+              $hash = (Get-FileHash (Join-Path 'dist' $name) -Algorithm SHA256).Hash.ToLower()
+              "$hash  $name"
+            }
+            # sha256sum format, LF line endings, no BOM.
+            [System.IO.File]::WriteAllText($sums, (($lines -join "`n") + "`n"))
+          }
+          $dmg = (Get-FileHash 'dist/RelayHub-Mac.dmg' -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::AppendAllText($sums, "$dmg  RelayHub-Mac.dmg`n")
+          Get-Content $sums
+
+      - name: Check SHA256SUMS.txt against the files
+        shell: pwsh
+        run: |
+          foreach ($name in 'RelayHub-Setup.exe', 'RelayHub.exe', 'RelayHub-Mac.dmg') {
+            $line = Select-String -Path dist/SHA256SUMS.txt -Pattern "^([0-9a-f]{64})  $([regex]::Escape($name))$"
+            if (-not $line) { throw "SHA256SUMS.txt has no line for $name." }
+            $expected = $line.Matches[0].Groups[1].Value
+            $actual = (Get-FileHash (Join-Path 'dist' $name) -Algorithm SHA256).Hash.ToLower()
+            if ($expected -ne $actual) { throw "Checksum mismatch for $name." }
+          }
+
+      # Records, signed by GitHub, that these exact files were built by this workflow from this
+      # tag. A failure here does not block the release; the release notes say whether it worked.
+      - name: Attest build provenance
+        id: attest
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/RelayHub-Setup.exe
+            dist/RelayHub.exe
+            dist/RelayHub-Mac.dmg
+
+      - name: Create draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SIGNED: ${{ steps.signing.outputs.enabled }}
+          ATTESTED: ${{ steps.attest.outcome }}
+        run: |
+          $sums = (Get-Content dist/SHA256SUMS.txt -Raw).Trim()
+          $fence = '```'
+          $lines = @(
+            '## Download'
+            ''
+            '- **Windows 10 or 11:** `RelayHub-Setup.exe`'
+            '- **Mac (macOS 13.5 or newer, Apple silicon or Intel):** `RelayHub-Mac.dmg`'
+            ''
+            '## Check your download'
+            ''
+            'SHA-256 checksums (the same lines are in `SHA256SUMS.txt`):'
+            ''
+            $fence
+            $sums
+            $fence
+            ''
+          )
+          if ($env:SIGNED -eq 'true') {
+            $lines += 'Both Windows programs are code-signed.'
+          } else {
+            $lines += 'The Windows programs are not code-signed, so Windows SmartScreen will warn. Run the installer only if its checksum matches.'
+          }
+          $lines += ''
+          $lines += "The Mac app is not notarized by Apple, so macOS blocks its first start. See [Install on a Mac](https://github.com/$env:GH_REPO#install-on-a-mac) for the one-time steps."
+          if ($env:ATTESTED -eq 'success') {
+            $lines += ''
+            $lines += "This build has a GitHub build provenance attestation. To check it with the GitHub CLI: ``gh attestation verify RelayHub-Setup.exe --repo $env:GH_REPO``"
+          }
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [System.IO.File]::WriteAllText($notes, (($lines -join "`n") + "`n"))
+          $flags = @('--draft', '--verify-tag', '--generate-notes', '--notes-file', $notes, '--title', "Relay Hub $env:TAG")
+          if ($env:TAG.Contains('-')) { $flags += '--prerelease' }
+          gh release create $env:TAG dist/RelayHub-Setup.exe dist/RelayHub.exe dist/RelayHub-Mac.dmg dist/SHA256SUMS.txt @flags
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE." }

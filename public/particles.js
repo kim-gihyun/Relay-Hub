@@ -374,6 +374,11 @@ function runWebGlEngine(canvas, gl, state) {
   let lastTs = performance.now();
 
   function frame(ts) {
+    // Background decoration: 60 frames a second at most, also on a 144 Hz screen.
+    if (ts - lastTs < 15) {
+      requestAnimationFrame(frame);
+      return;
+    }
     const dt = Math.min((ts - lastTs) / 1000, 0.05);
     lastTs = ts;
     if (!state.paused) elapsed += dt;
@@ -463,6 +468,11 @@ function run2dFallback(canvas, state) {
   let lastTs = performance.now();
 
   function frame(ts) {
+    // Background decoration: 60 frames a second at most, also on a 144 Hz screen.
+    if (ts - lastTs < 15) {
+      requestAnimationFrame(frame);
+      return;
+    }
     const dt = Math.min((ts - lastTs) / 1000, 0.05);
     lastTs = ts;
     if (!state.paused) elapsed += dt;

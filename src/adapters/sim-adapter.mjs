@@ -2,21 +2,25 @@ const AGENT_PERSONAS = {
   claude: {
     name: 'Claude / Claude Code',
     strength: 'architecture, careful implementation, and codebase edits',
-    setupHint: 'Add an Anthropic API key in Settings or sign into `claude` CLI.',
+    setupHint: 'Open **Connect** (bottom left) to sign in to Claude Code or add an Anthropic API key.',
   },
   codex: {
     name: 'ChatGPT / Codex',
     strength: 'edge-case review, test generation, and rapid prototyping',
-    setupHint: 'Sign into `codex login` or add an OpenAI API key in Settings.',
+    setupHint: 'Open **Connect** (bottom left) to sign in to Codex or add an OpenAI API key.',
   },
   gemini: {
     name: 'Gemini / Antigravity',
     strength: 'long-context synthesis, planning, and cross-file analysis',
-    setupHint: 'Sign into `gemini` CLI or add a Gemini API key in Settings.',
+    setupHint: 'Open **Connect** (bottom left) to add a free Gemini API key.',
   },
 };
 
+// Typing pace of the demo reply. Tests that do not depend on the pace set it to 0.
+const TYPING_MS = Number(process.env.RELAY_SIM_TYPING_MS ?? 14);
+
 function sleep(ms) {
+  if (!ms) return new Promise((r) => setImmediate(r));
   return new Promise((r) => setTimeout(r, ms));
 }
 
@@ -30,7 +34,7 @@ export async function runSimulatedAgent({ agentId, model, userPrompt, handoffPac
   const modified = handoffPacket?.workspace_snapshot?.modified_files || [];
 
   const sections = [
-    `> **[Local Handoff Simulator — ${persona.name}]**  \n> No live API key or CLI is active for \`${agentId}\` yet, so Relay is demonstrating the exact cross-agent handoff payload it would receive. *${persona.setupHint}*`,
+    `> **[Not connected — this is a simulated reply from ${persona.name}]**  \n> \`${agentId}\` is not signed in yet, so no real model answered. Relay is showing the handoff it would have received. ${persona.setupHint}`,
     '',
     `### Handoff Received`,
     `- **Continued from:** \`${prevAgent}\` (${priorTurns} prior turn${priorTurns === 1 ? '' : 's'} in shared history)`,
@@ -61,7 +65,7 @@ export async function runSimulatedAgent({ agentId, model, userPrompt, handoffPac
     `- ${persona.name} verified continuity from ${prevAgent} on "${handoffPacket?.mission_title || 'mission'}".`,
     '',
     `Next Steps:`,
-    `- Connect a live API key or CLI for ${agentId} in Settings to replace simulated output with live model execution.`
+    `- Open Connect and sign in to ${agentId} to get real answers instead of this simulated one.`
   );
 
   const fullText = sections.join('\n');
@@ -72,7 +76,7 @@ export async function runSimulatedAgent({ agentId, model, userPrompt, handoffPac
     const piece = tokens.slice(i, i + 4).join('');
     assembled += piece;
     onChunk?.(piece);
-    await sleep(14);
+    await sleep(TYPING_MS);
   }
   return { text: assembled, mode: 'sim', model: model ? `${model} (sim)` : `${agentId}-simulator` };
 }

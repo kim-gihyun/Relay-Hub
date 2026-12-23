@@ -2,84 +2,113 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Relay Hub Bridge</title>
+  <title>Relay Web Bridge</title>
   <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #111827;
+      --muted: #4b5563;
+      --field: #f3f4f6;
+      --border: #9ca3af;
+      --accent: #0369a1;
+      --ok: #047857;
+      --warn: #b45309;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --fg: #f1f5fc;
+        --muted: #aab6c8;
+        --field: #111a2e;
+        --border: #52627a;
+        --accent: #65c9f5;
+        --ok: #5eead4;
+        --warn: #fbbf24;
+      }
+    }
     body {
       margin: 0;
-      width: 310px;
-      background: #010206;
-      color: #f1f5fc;
-      font-family: Georgia, 'Times New Roman', serif;
+      width: 330px;
+      background: var(--bg);
+      color: var(--fg);
+      font: 13px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif;
       padding: 14px;
     }
-    h1 {
-      margin: 0 0 8px;
-      font-size: 18px;
-      font-weight: 500;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-    .pill {
-      font-size: 10px;
-      letter-spacing: 0.12em;
-      text-transform: uppercase;
-      padding: 2px 8px;
-      border-radius: 99px;
-      border: 1px solid rgba(161,188,229,0.28);
-      color: #9baac2;
-    }
-    .pill.ok { color: #65c9f5; border-color: rgba(101,201,245,0.45); }
-    label {
-      display: block;
-      font-size: 11px;
-      letter-spacing: 0.12em;
-      text-transform: uppercase;
-      color: #9baac2;
-      margin: 10px 0 4px;
-    }
-    select {
+    h1 { margin: 0 0 6px; font-size: 16px; font-weight: 600; }
+    h2 { margin: 14px 0 6px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    #conn { margin: 0 0 4px; font-weight: 600; }
+    #conn.ok { color: var(--ok); }
+    #conn.warn { color: var(--warn); }
+    .hint { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+    label { display: block; }
+    .field-label { font-size: 12px; color: var(--muted); margin: 6px 0 3px; }
+    input[type="password"], input[type="text"], select {
+      box-sizing: border-box;
       width: 100%;
-      background: #060b16;
-      color: #f1f5fc;
-      border: 1px solid rgba(161,188,229,0.25);
+      background: var(--field);
+      color: var(--fg);
+      border: 1px solid var(--border);
       border-radius: 4px;
-      padding: 7px 8px;
-      font-family: inherit;
+      padding: 6px 8px;
+      font: inherit;
     }
-    .row {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 8px;
-      margin-top: 12px;
-    }
+    .inline { display: flex; gap: 6px; align-items: center; }
+    .inline input { flex: 1; min-width: 0; }
+    .check { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; }
+    .check input { margin-top: 2px; flex-shrink: 0; }
     button {
-      background: #0c1423;
-      color: #f1f5fc;
-      border: 1px solid rgba(161,188,229,0.28);
-      border-radius: 2px;
-      padding: 8px 10px;
-      font-size: 11px;
-      letter-spacing: 0.1em;
-      text-transform: uppercase;
+      background: var(--field);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 10px;
+      font: inherit;
       cursor: pointer;
     }
-    button:hover { border-color: #65c9f5; background: rgba(2,151,222,0.18); }
-    #msg { margin-top: 10px; font-size: 12px; color: #65c9f5; min-height: 16px; }
+    button:hover { border-color: var(--accent); }
+    button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+    #msg { margin-top: 10px; min-height: 18px; }
   </style>
 </head>
 <body>
-  <h1>
-    <span>Relay Hub</span>
-    <span id="conn" class="pill">Checking...</span>
-  </h1>
-  <label for="mission-select">Target Mission</label>
+  <h1>Relay Web Bridge</h1>
+  <p id="conn" role="status" aria-live="polite">Checking...</p>
+  <p id="conn-hint" class="hint"></p>
+
+  <h2>Pairing</h2>
+  <form id="pair-form">
+    <label for="pair-code" class="field-label">Pairing code from Relay &rarr; Connect Agents</label>
+    <div class="inline">
+      <input id="pair-code" type="password" autocomplete="off" spellcheck="false" />
+      <button id="pair-save" type="submit">Save</button>
+    </div>
+    <label class="check"><input id="pair-show" type="checkbox" /> <span>Show code</span></label>
+    <p id="pair-state" class="hint"></p>
+  </form>
+
+  <h2>Permissions</h2>
+  <label class="check">
+    <input id="opt-autoindex" type="checkbox" />
+    <span>Automatically save chats I open on ChatGPT, Claude and Gemini to Relay (stays on this computer)</span>
+  </label>
+  <label class="check">
+    <input id="opt-remote" type="checkbox" />
+    <span>Let Relay send prompts in this browser tab (only while the tab is visible and its message box is empty)</span>
+  </label>
+
+  <h2>This chat</h2>
+  <label for="mission-select" class="field-label">Relay thread</label>
   <select id="mission-select"></select>
   <div class="row">
-    <button id="btn-sync">Sync Tab</button>
-    <button id="btn-inject">Inject Handoff</button>
+    <button id="btn-sync" type="button">Send this chat to Relay</button>
+    <button id="btn-inject" type="button">Insert handoff</button>
   </div>
-  <div id="msg"></div>
+  <p id="msg" role="status" aria-live="polite"></p>
   <script src="popup.js"></script>
 </body>
 </html>
